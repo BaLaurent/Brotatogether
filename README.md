@@ -5,12 +5,37 @@ code. Fork of [Brotatogether](https://github.com/boardengineer/Brotatogether) by
 lobbies and Steam P2P are replaced by the relay, and character selection, the co-op shop and in-run
 sync are reworked.
 
-## Install (players)
+## Installation (FR)
 
-Download `Brotatogether-Relay-<version>.zip` from the Releases page and follow its `README.txt`:
-extract it into the Brotato game folder, run `install-windows.bat` (or `install-linux.sh`), start the
-game, then Multiplayer. The host clicks Host and shares the room code; the others type it and click
-Join. Everyone needs the same version.
+1. Télécharge le dernier `Brotatogether-Relay-<version>.zip` depuis la page
+   [Releases](https://github.com/BaLaurent/Brotatogether/releases/latest).
+2. Dans Steam, désabonne-toi des mods Workshop « Brotatogether » et « Online Co-op » (Tiimo).
+3. Steam > Brotato > clic droit > Gérer > Parcourir les fichiers locaux : ça ouvre le dossier du jeu.
+4. Extrais **tout** le contenu du zip dans ce dossier (`override.cfg` doit être à côté de `Brotato.exe`).
+5. Windows : double-clique `install-windows.bat`. Linux (version native) : lance `./install-linux.sh`.
+6. Lance Brotato, puis Menu principal > **Multiplayer** :
+   - l'hôte clique **Host** et donne le code de salle affiché aux autres ;
+   - les autres tapent le code et cliquent **Join**.
+
+Tout le monde doit avoir **la même version** du mod, sinon la connexion est refusée.
+
+Désinstaller : supprime `override.cfg` et `mods/Pasha-Brotatogether.zip` du dossier du jeu.
+
+## Install (EN)
+
+1. Download the latest `Brotatogether-Relay-<version>.zip` from
+   [Releases](https://github.com/BaLaurent/Brotatogether/releases/latest).
+2. In Steam, unsubscribe from the Workshop mods "Brotatogether" and "Online Co-op" (Tiimo).
+3. Steam > Brotato > right click > Manage > Browse local files: this opens the game folder.
+4. Extract **everything** from the zip into that folder (`override.cfg` must sit next to `Brotato.exe`).
+5. Windows: double-click `install-windows.bat`. Linux (native build): run `./install-linux.sh`.
+6. Start Brotato, then Main menu > **Multiplayer**:
+   - the host clicks **Host** and shares the room code shown;
+   - the others type the code and click **Join**.
+
+Everyone needs **the same version** of the mod, otherwise the connection is refused.
+
+Uninstall: delete `override.cfg` and `mods/Pasha-Brotatogether.zip` from the game folder.
 
 The Steam build of Brotato only loads mods from subscribed Workshop items, so the release ships an
 `override.cfg` that swaps in `loader/brotatogether_loader.gd`, which also loads zips from the game's
