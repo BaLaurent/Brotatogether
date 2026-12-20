@@ -7,6 +7,7 @@ const SteamConnectionScript = preload("res://mods-unpacked/Pasha-Brotatogether/s
 # item with that same id in the container, so duplicates stay addressable.
 const SHOP_ITEM_OCC_SEPARATOR := "#"
 const RESYNC_INTERVAL_MS := 1000
+const REJOIN_PULL_INTERVAL_S := 1.2   # client rebuilt by a RESYNC: how often it asks the host for the shop state
 
 # Every stat key the shop stat panels display (stats_container.tscn exports, lowercased
 # the way StatContainer hashes them). The HOST ships Utils.get_stat for each of these
@@ -110,6 +111,16 @@ func _ready():
 
 		if steam_connection.is_host():
 			steam_connection.send_host_entered_shop()
+		elif not steam_connection.take_resync_for("shop").empty():
+			# This shop was loaded by a RESYNC (the client dropped and came back): the host will not
+			# volunteer a shop state, so keep asking until the first one lands.
+			print("BTREJOIN shop rebuilt wave=%d idx=%d" % [RunData.current_wave, steam_connection.get_my_index()])
+			var pull_timer := Timer.new()
+			pull_timer.wait_time = REJOIN_PULL_INTERVAL_S
+			var _err_pull = pull_timer.connect("timeout", self, "_bt_rejoin_pull_tick", [pull_timer])
+			add_child(pull_timer)
+			pull_timer.start()
+			call_deferred("_bt_rejoin_pull_tick", pull_timer)
 
 
 func _process(_delta):
@@ -1159,3 +1170,20 @@ func _bt_hide_offpage_popup(player_index: int) -> void:
 		cont._popup_dim_screen.visible = false
 	else:
 		popup.hide()
+
+
+# --- Mid-run reconnect (steam_connection.gd "Mid-run reconnect") ----------------------------
+
+# Host: what a rejoining client needs to know about this scene (merged into RESYNC). The shop
+# state itself travels separately, pulled by the client through SHOP_RESYNC_REQUEST.
+func bt_resync_info() -> Dictionary:
+	return {"SCENE": "shop"}
+
+
+# Client after a RESYNC: request the host's shop state until it arrives (_update_shop clears
+# waiting_to_start_shop). The host throttles to one answer per second per player.
+func _bt_rejoin_pull_tick(pull_timer : Timer) -> void:
+	if not waiting_to_start_shop:
+		pull_timer.stop()
+		return
+	steam_connection.send_message(SteamConnectionScript.MessageType.MESSAGE_TYPE_SHOP_RESYNC_REQUEST, {}, 0)

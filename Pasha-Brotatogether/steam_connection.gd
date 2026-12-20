@@ -97,6 +97,11 @@ enum MessageType {
 	MESSAGE_TYPE_DIFFICULTY_STATE,
 	MESSAGE_TYPE_DIFFICULTY_CHOSEN,
 	MESSAGE_TYPE_SHOP_RESYNC_REQUEST,
+	# Host -> one rejoining client (reliable), mid-run reconnect: everything the client needs to
+	# rebuild its run. {SCENE: "main"|"shop" ("" = cannot resume, REASON says why), WAVE, ZONE,
+	# PLAYERS: [JSON string of PlayerRunData.serialize() per player], CHARACTERS: [ids],
+	# BONUS_GOLD, + the scene's own extras (main: ROUND_STARTED, TIME_LEFT, WAVE_OVER, DEAD)}
+	MESSAGE_TYPE_RESYNC,
 }
 
 # Client: set by _receive_run_ended so the host's expected room close right after it is
@@ -421,6 +426,16 @@ func _ready():
 	add_child(_status_timer)
 	_status_timer.start(STATUS_INTERVAL_S)
 
+	_rejoin_timer = Timer.new()
+	_rejoin_timer.one_shot = true
+	_err = _rejoin_timer.connect("timeout", self, "_rejoin_tick")
+	add_child(_rejoin_timer)
+
+	_readmit_timer = Timer.new()
+	_readmit_timer.wait_time = READMIT_INTERVAL_S
+	_err = _readmit_timer.connect("timeout", self, "_flush_readmits")
+	add_child(_readmit_timer)
+
 
 # Client: the newest MAIN_STATE and enemy chunks wait here and are applied at most once per
 # RENDERED frame (_process), not on every physics step. Under load Godot runs several
@@ -477,6 +492,38 @@ func join_room(server : String, port : int, room : String, player_name : String)
 var _connecting_room : String = ""
 var _room_serial : int = 0
 
+# --- Mid-run reconnect state (see the "Mid-run reconnect" section at the end of this file) ---
+const REJOIN_TOTAL_MS := 120000        # client: how long it keeps trying (the relay holds the seat 120 s)
+const REJOIN_FIRST_DELAY_S := 0.5
+const REJOIN_INTERVAL_S := 2.0
+const REJOIN_ATTEMPT_STALE_MS := 8000  # an attempt older than this is abandoned for a fresh one
+const READMIT_INTERVAL_S := 0.5
+const READMIT_GIVE_UP_MS := 30000      # host: no main/shop scene for this long -> tell the client
+
+var _rejoining : bool = false          # client: link lost mid-run, trying to get back in
+var _rejoin_welcomed : bool = false    # client: reattached to the relay, waiting for the host's RESYNC
+var _rejoin_lost_ms : int = 0
+var _rejoin_attempt_ms : int = 0
+var _rejoin_attempts : int = 0
+var _rejoin_timer : Timer
+var _rejoin_layer : CanvasLayer = null
+var _rejoin_title : Label = null
+var _rejoin_detail : Label = null
+# Client: the RESYNC that rebuilt this run, kept until the new scene consumes it (take_resync_for).
+var resync_state : Dictionary = {}
+# Host: player index -> {id, name, since}; members that came back and wait for a scene that can
+# take them (main mid-wave or the shop) before they are readmitted.
+var _pending_readmits : Dictionary = {}
+var _readmit_timer : Timer
+# Host: per readmitted player index -- when it was readmitted, how many consecutive statuses
+# reported a scene other than ours, and when we last re-sent its RESYNC (see _check_rescene).
+const RESCENE_WATCH_MS := 30000
+const RESCENE_MISMATCHES := 2
+const RESCENE_MIN_INTERVAL_MS := 5000
+var _readmitted_ms : Dictionary = {}
+var _scene_mismatches : Dictionary = {}
+var _rescene_sent_ms : Dictionary = {}
+
 
 func _connect_room(server : String, port : int, room : String, player_name : String, role : String) -> int:
 	if game_lobby_id > 0:
@@ -519,6 +566,7 @@ func leave_game_lobby() -> void:
 	_roster_seated = false
 	_awaiting_roster = false
 	_connect_timer.stop()
+	_end_rejoin_state()
 	for i in MAX_SLOTS:
 		locked_slots[i] = false
 	lobby_members.clear()
@@ -585,7 +633,10 @@ func _connect_timer_timeout() -> void:
 
 # --- Relay events ---------------------------------------------------------------------------
 
-func _on_relay_welcomed(my_id : int, host_id : int, token : String, _rejoined : bool, members : Array, host_compat : Dictionary) -> void:
+func _on_relay_welcomed(my_id : int, host_id : int, token : String, rejoined : bool, members : Array, host_compat : Dictionary) -> void:
+	if _rejoining:
+		_on_rejoin_welcomed(my_id, host_id, token, rejoined, members)
+		return
 	_connect_timer.stop()
 	steam_id = my_id
 	game_lobby_owner_id = host_id
@@ -627,6 +678,9 @@ func _member_name(members : Array, member_id : int) -> String:
 
 
 func _on_relay_rejected(reason : String, detail : String) -> void:
+	if _rejoining:
+		_on_rejoin_rejected(reason, detail)
+		return
 	_connect_timer.stop()
 	game_lobby_id = -1
 	last_reject_reason = reason
@@ -658,9 +712,14 @@ func _reject_text(reason : String, detail : String) -> String:
 
 
 # Only the host seats or refuses a newcomer; clients learn the roster from the host.
-func _on_relay_member_joined(member_id : int, member_name : String, _rejoined : bool) -> void:
+func _on_relay_member_joined(member_id : int, member_name : String, rejoined : bool) -> void:
 	print("%s has joined the room." % member_name)
-	if is_host():
+	if not is_host():
+		return
+	if rejoined and not _lobby_open and lobby_members.has(member_id) and not _kicked_ids.has(member_id):
+		# A seated member reattached with its token while the run is on: not a newcomer.
+		_host_queue_readmit(member_id, member_name)
+	else:
 		_host_admit(member_id, member_name)
 
 
@@ -694,6 +753,9 @@ func _on_relay_connection_lost() -> void:
 		return
 	if run_ended_by_host:
 		leave_game_lobby()
+		return
+	if _can_auto_rejoin():
+		_start_rejoin()
 		return
 	_return_to_menu("Lost the connection to the relay server")
 
@@ -840,6 +902,7 @@ func _host_member_left(member_id : int, member_name : String) -> void:
 	var idx := get_lobby_index_for_player(member_id)
 	if idx <= 0:
 		return
+	_pending_readmits.erase(idx)
 	if _lobby_open:
 		var open_before := _roster_open_slot_count()
 		lobby_members.remove(idx)
@@ -946,6 +1009,7 @@ func _receive_status(data : Dictionary, sender_id : int) -> void:
 		return
 	player_latencies[idx] = int(float(data.get("RTT_MS", 0.0)) + relay.rtt_ms)
 	emit_signal("client_status_received", data, idx)
+	_check_rescene(idx, str(data.get("CURRENT_SCENE", "")))
 
 
 func _send_player_statuses() -> void:
@@ -1308,6 +1372,8 @@ func _dispatch(message_type : int, data : Dictionary, sender_id : int, wire_byte
 		_receive_shop_meca_upgrade(data, sender_id)
 	elif message_type == MessageType.MESSAGE_TYPE_MAIN_SCENE_WEAPON_ACTION:
 		_receive_main_scene_weapon_action(data, sender_id)
+	elif message_type == MessageType.MESSAGE_TYPE_RESYNC:
+		_receive_resync(data, sender_id)
 
 
 # Wall-clock stamp for lobby log lines ("[HH:MM:SS.mmm] "), so the two machines' logs can
@@ -1855,3 +1921,316 @@ func send_host_entered_shop() -> void:
 
 func _receive_host_entered_shop() -> void:
 	emit_signal("host_entered_shop")
+
+
+# --- Mid-run reconnect ---------------------------------------------------------------------
+# A client that loses the relay link while a run is on keeps its scene and its seat: the relay
+# holds the member 120 s and a HELLO carrying the old token reattaches it (rejoined = true).
+# The host then readmits the seat and sends RESYNC, which rebuilds the client's run (RunData
+# players, wave, and the main or shop scene -- _receive_resync). A host loss is never retried:
+# the room is gone, so that still ends in the menu.
+
+# Client: may this loss be recovered? (already trying counts: a failed attempt is a loss too)
+func _can_auto_rejoin() -> bool:
+	if _rejoining:
+		return true
+	return not is_host() and _roster_seated and _last_token != "" and _last_room != "" \
+			and $"/root/BrotogetherOptions".in_multiplayer_game
+
+
+func _start_rejoin() -> void:
+	if _rejoining and not _rejoin_welcomed:
+		return   # a failed attempt: the retry timer is already armed
+	_rejoin_lost_ms = OS.get_ticks_msec()
+	if not _rejoining:
+		_rejoining = true
+		_rejoin_attempts = 0
+		print("BTREJOIN lost room=%s id=%d" % [_last_room, steam_id])
+		_show_rejoin_overlay()
+	else:
+		print("BTREJOIN lost again before the host resumed us")
+	_rejoin_welcomed = false
+	_rejoin_timer.start(REJOIN_FIRST_DELAY_S)
+
+
+# One step of the reconnect loop: every 2 s, a fresh HELLO with the old token, for up to 120 s.
+func _rejoin_tick() -> void:
+	if not _rejoining:
+		return
+	var now := OS.get_ticks_msec()
+	var elapsed := now - _rejoin_lost_ms
+	if elapsed > REJOIN_TOTAL_MS:
+		print("BTREJOIN gave up after=%d attempts=%d" % [elapsed, _rejoin_attempts])
+		_rejoin_give_up("Could not reconnect.")
+		return
+	_rejoin_timer.start(REJOIN_INTERVAL_S)
+	if _rejoin_welcomed:
+		_update_rejoin_overlay("Reconnected - waiting for the host to resume your game...", elapsed)
+		return
+	if relay.is_open() and now - _rejoin_attempt_ms < REJOIN_ATTEMPT_STALE_MS:
+		return   # the previous attempt is still connecting
+	_rejoin_attempts += 1
+	_rejoin_attempt_ms = now
+	_update_rejoin_overlay("Connection lost - reconnecting...", elapsed)
+	var hello := {
+		"room": _last_room,
+		"name": _last_name,
+		"role": "join",
+		"compat": _local_compat(),
+		"token": _last_token,
+	}
+	_connecting_room = _last_room
+	var err : int = relay.connect_to_relay(_last_server, _last_port, hello)
+	if err != OK:
+		print("BTREJOIN attempt %d could not start: error %d" % [_rejoin_attempts, err])
+
+
+func _on_rejoin_welcomed(my_id : int, host_id : int, token : String, rejoined : bool, _members : Array) -> void:
+	if not rejoined or host_id != game_lobby_owner_id:
+		# The hold ran out (or the room is a different one): we would be a stranger now.
+		print("BTREJOIN refused rejoined=%s host_id=%d expected=%d" % [str(rejoined), host_id, game_lobby_owner_id])
+		_rejoin_give_up("Could not reconnect: your seat was released.")
+		return
+	steam_id = my_id
+	_last_token = token
+	_rejoin_welcomed = true
+	print("BTREJOIN ok after=%d" % (OS.get_ticks_msec() - _rejoin_lost_ms))
+	_update_rejoin_overlay("Reconnected - waiting for the host to resume your game...", OS.get_ticks_msec() - _rejoin_lost_ms)
+
+
+func _on_rejoin_rejected(reason : String, detail : String) -> void:
+	print("BTREJOIN rejected: %s (%s)" % [reason, detail])
+	match reason:
+		"no_such_room":
+			_rejoin_give_up("Could not reconnect: the host has left.")
+		"proto_mismatch", "bad_room_code", "bad_hello":
+			_rejoin_give_up(_reject_text(reason, detail))
+		_:
+			pass   # hello_timeout, server_full, ...: the retry timer tries again
+
+
+func _rejoin_give_up(message : String) -> void:
+	_return_to_menu(message)
+
+
+func _finish_rejoin() -> void:
+	_rejoining = false
+	_rejoin_welcomed = false
+	_rejoin_timer.stop()
+	_hide_rejoin_overlay()
+
+
+# Every way out of the lobby ends the reconnect machinery too (called from leave_game_lobby).
+func _end_rejoin_state() -> void:
+	_finish_rejoin()
+	_pending_readmits.clear()
+	_readmitted_ms.clear()
+	_scene_mismatches.clear()
+	_rescene_sent_ms.clear()
+	_readmit_timer.stop()
+	resync_state = {}
+
+
+func _show_rejoin_overlay() -> void:
+	_hide_rejoin_overlay()
+	var layer := CanvasLayer.new()
+	layer.layer = 128
+	layer.pause_mode = Node.PAUSE_MODE_PROCESS
+	var dim := ColorRect.new()
+	dim.color = Color(0, 0, 0, 0.75)
+	dim.mouse_filter = Control.MOUSE_FILTER_STOP
+	dim.anchor_right = 1.0
+	dim.anchor_bottom = 1.0
+	layer.add_child(dim)
+	var waiting = load("res://mods-unpacked/Pasha-Brotatogether/client/waiting.tscn").instance()
+	waiting.position = Vector2(0, 360)
+	layer.add_child(waiting)
+	_rejoin_title = waiting.get_node("Label")
+	_rejoin_detail = waiting.get_node("Message")
+	_rejoin_title.align = Label.ALIGN_CENTER
+	_rejoin_detail.align = Label.ALIGN_CENTER
+	_rejoin_layer = layer
+	add_child(layer)
+	_update_rejoin_overlay("Connection lost - reconnecting...", 0)
+
+
+func _update_rejoin_overlay(title : String, elapsed_ms : int) -> void:
+	if _rejoin_title == null or not is_instance_valid(_rejoin_title):
+		return
+	_rejoin_title.text = title
+	_rejoin_detail.text = "%d s / %d s" % [elapsed_ms / 1000, REJOIN_TOTAL_MS / 1000]
+
+
+func _hide_rejoin_overlay() -> void:
+	if _rejoin_layer != null and is_instance_valid(_rejoin_layer):
+		_rejoin_layer.queue_free()
+	_rejoin_layer = null
+	_rejoin_title = null
+	_rejoin_detail = null
+
+
+# Client: the host readmitted us and describes where the run is. Rebuild the per-player run data
+# from the host's, then reload the scene the host is in; its snapshots and the BTMISS statics
+# requests refill the world. The new scene reads resync_state (take_resync_for).
+func _receive_resync(data : Dictionary, sender_id : int) -> void:
+	if is_host() or sender_id != game_lobby_owner_id:
+		return
+	var scene_kind := str(data.get("SCENE", ""))
+	print("BTREJOIN resync scene=%s wave=%d players=%d" % [scene_kind, int(data.get("WAVE", -1)), data.get("PLAYERS", []).size()])
+	if scene_kind != "main" and scene_kind != "shop":
+		_return_to_menu(str(data.get("REASON", "The host is not in a wave or in the shop, so your game cannot be resumed.")))
+		return
+	if not _apply_resync_run_data(data):
+		_return_to_menu("Could not rebuild your game from the host's state.")
+		return
+	resync_state = data
+	_finish_rejoin()
+	# Anything queued for the scene that is about to be replaced.
+	_pending_state = null
+	_pending_chunks = []
+	_pending_side = null
+	_pending_state_events.clear()
+	_superseded_spawns = {}
+	Utils.remote_player_stats.clear()
+	get_tree().paused = false
+	var path : String = MenuData.game_scene if scene_kind == "main" else RunData.get_shop_scene_path()
+	var _error = get_tree().change_scene(path)
+
+
+# Replace RunData's players with the host's (the game's own save format, JSON round-tripped
+# exactly like a loaded run) and drop every cache derived from them. False when the payload is
+# unusable; RunData is then untouched.
+func _apply_resync_run_data(data : Dictionary) -> bool:
+	var serialized = data.get("PLAYERS", [])
+	if not serialized is Array or serialized.empty():
+		return false
+	var rebuilt := []
+	for entry in serialized:
+		var parsed = parse_json(str(entry))
+		if not parsed is Dictionary:
+			return false
+		rebuilt.push_back(PlayerRunData.new().deserialize(parsed))
+	RunData.players_data = rebuilt
+	RunData.current_wave = int(data.get("WAVE", RunData.current_wave))
+	RunData.bonus_gold = int(data.get("BONUS_GOLD", RunData.bonus_gold))
+	if int(data.get("ZONE", RunData.current_zone)) != RunData.current_zone:
+		print("BTREJOIN WARNING host zone %d differs from ours %d" % [int(data.get("ZONE", -1)), RunData.current_zone])
+	Utils.reset_stat_caches()
+	RunData.reset_run_caches()
+	LinkedStats.reset()
+	return true
+
+
+# The scene that just loaded after a RESYNC asks for it once: returns it (and forgets it) when
+# it is for `kind` ("main" or "shop"), else {}.
+func take_resync_for(kind : String) -> Dictionary:
+	if str(resync_state.get("SCENE", "")) != kind:
+		return {}
+	var taken := resync_state
+	resync_state = {}
+	return taken
+
+
+# Host: a seated member came back with its token while the run is on. It is readmitted as soon
+# as the host is in a scene that can take it; until then its seat stays marked as left (so the
+# wave-end chooser keeps auto-resolving it).
+func _host_queue_readmit(member_id : int, member_name : String) -> void:
+	var idx := get_lobby_index_for_player(member_id)
+	if idx <= 0:
+		return
+	_pending_readmits[idx] = {"id": member_id, "name": member_name, "since": OS.get_ticks_msec()}
+	_flush_readmits()
+	if not _pending_readmits.empty() and _readmit_timer.is_stopped():
+		_readmit_timer.start()
+
+
+func _flush_readmits() -> void:
+	var scene = get_tree().current_scene
+	var info := {}
+	if scene != null and scene.has_method("bt_resync_info"):
+		info = scene.bt_resync_info()
+	var kind := str(info.get("SCENE", ""))
+	var now := OS.get_ticks_msec()
+	for idx in _pending_readmits.keys():
+		var entry : Dictionary = _pending_readmits[idx]
+		if idx >= lobby_members.size() or lobby_members[idx] != entry["id"]:
+			_pending_readmits.erase(idx)
+			continue
+		if kind == "":
+			if now - int(entry["since"]) > READMIT_GIVE_UP_MS:
+				_pending_readmits.erase(idx)
+				send_p2p_packet({"SCENE": "", "REASON": "The host is not in a wave or in the shop, so your game cannot be resumed."}, MessageType.MESSAGE_TYPE_RESYNC, int(entry["id"]))
+			continue
+		if kind == "main" and bool(info.get("WAVE_OVER", false)):
+			continue   # the wave-end chooser: wait for the shop
+		_pending_readmits.erase(idx)
+		_host_readmit(idx, str(entry["name"]), info)
+	if _pending_readmits.empty():
+		_readmit_timer.stop()
+
+
+func _host_readmit(idx : int, member_name : String, info : Dictionary) -> void:
+	left_players.erase(idx)
+	_readmitted_ms[idx] = OS.get_ticks_msec()
+	_scene_mismatches[idx] = 0
+	var scene = get_tree().current_scene
+	if scene != null and scene.has_method("bt_on_readmit"):
+		scene.bt_on_readmit(idx)
+	print("BTREJOIN readmit idx=%d" % idx)
+	print("BTLOBBY " + bt_ts() + "%s is back in slot %d (scene=%s)" % [member_name, idx, str(info.get("SCENE", ""))])
+	_publish_roster()
+	send_p2p_packet(_build_resync(info), MessageType.MESSAGE_TYPE_RESYNC, lobby_members[idx])
+	print("BTREJOIN resync sent idx=%d bytes=%d" % [idx, last_packet_bytes])
+
+
+func _build_resync(info : Dictionary) -> Dictionary:
+	var players := []
+	for player_data in RunData.players_data:
+		players.push_back(to_json(player_data.serialize()))
+	var characters := []
+	for i in RunData.get_player_count():
+		var character = RunData.get_player_character(i)
+		characters.push_back(character.my_id if character != null else "")
+	var result := {
+		"WAVE": RunData.current_wave,
+		"ZONE": RunData.current_zone,
+		"PLAYERS": players,
+		"CHARACTERS": characters,
+		"BONUS_GOLD": RunData.bonus_gold,
+	}
+	for key in info:
+		result[key] = info[key]
+	return result
+
+
+# Host: a freshly readmitted client can end up in the wrong scene: the host moved between the
+# main scene and the shop while the client was still loading its RESYNC scene, and one-shot
+# HOST_ENTERED_SHOP / LEAVE_SHOP had no listener yet. Its 1 Hz status names its scene, so for 30 s
+# after a readmit, RESCENE_MISMATCHES consecutive statuses that differ from ours re-send RESYNC for
+# the scene we are in now (at most once per 5 s per player).
+func _check_rescene(idx : int, client_scene : String) -> void:
+	if not _readmitted_ms.has(idx) or client_scene == "":
+		return
+	var now := OS.get_ticks_msec()
+	if now - int(_readmitted_ms[idx]) > RESCENE_WATCH_MS:
+		_readmitted_ms.erase(idx)
+		_scene_mismatches.erase(idx)
+		return
+	var scene = get_tree().current_scene
+	if scene == null or not scene.has_method("bt_resync_info") or left_players.has(idx) or _pending_readmits.has(idx):
+		return
+	if scene.name == client_scene:
+		_scene_mismatches[idx] = 0
+		return
+	_scene_mismatches[idx] = int(_scene_mismatches.get(idx, 0)) + 1
+	if _scene_mismatches[idx] < RESCENE_MISMATCHES:
+		return
+	if now - int(_rescene_sent_ms.get(idx, -RESCENE_MIN_INTERVAL_MS)) < RESCENE_MIN_INTERVAL_MS:
+		return
+	var info : Dictionary = scene.bt_resync_info()
+	if str(info.get("SCENE", "")) == "" or idx >= lobby_members.size():
+		return
+	_rescene_sent_ms[idx] = now
+	_scene_mismatches[idx] = 0
+	print("BTREJOIN rescene idx=%d scene=%s" % [idx, str(info["SCENE"])])
+	send_p2p_packet(_build_resync(info), MessageType.MESSAGE_TYPE_RESYNC, lobby_members[idx])

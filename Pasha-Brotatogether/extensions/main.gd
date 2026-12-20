@@ -276,11 +276,14 @@ func _ready():
 		my_player_index = steam_connection.get_my_index()
 
 		var alive_flags := []
-		for p in _players:
-			alive_flags.push_back(is_instance_valid(p) and not p.dead)
+		for player_slot in _players.size():
+			var p = _players[player_slot]
+			# A seat the host still lists as left counts as not alive (until its member is readmitted).
+			alive_flags.push_back(is_instance_valid(p) and not p.dead and not steam_connection.left_players.has(player_slot))
 		print("BTWAVE start wave=%d idx=%d alive=%s" % [RunData.current_wave, my_player_index, str(alive_flags)])
 
 		call_deferred("multiplayer_ready")
+		call_deferred("_bt_apply_resync")
 
 
 func _physics_process(delta : float):
@@ -2667,3 +2670,51 @@ func _resolve_left_players_chooser() -> void:
 		elif pc._upgrades_container.visible and pc._old_upgrades.size() > 0:
 			pc._on_choose_button_pressed(pc._old_upgrades[0])
 			print("BTLOBBY " + steam_connection.bt_ts() + "auto-resolved upgrade for departed slot %d" % idx)
+
+
+# --- Mid-run reconnect (steam_connection.gd "Mid-run reconnect") ----------------------------
+
+# Host: what a rejoining client needs to know about this scene (merged into RESYNC).
+# WAVE_OVER: the wave is cleaned up and the chooser/shop transition is under way, so a member
+# is readmitted only once the shop is up. DEAD: slots whose player is dead here (the one-shot
+# death events were missed while the client was away). ROUND_STARTED: the wave timer is running.
+func bt_resync_info() -> Dictionary:
+	var dead := []
+	for i in _players.size():
+		var p = _players[i]
+		if not is_instance_valid(p) or p.dead:
+			dead.push_back(i)
+	return {
+		"SCENE": "main",
+		"WAVE_OVER": _cleaning_up,
+		"ROUND_STARTED": not waiting_to_start_round,
+		"DEAD": dead,
+	}
+
+
+# Host: a member was just readmitted. Spawn statics ride the reliable spawn event only once per
+# id, so the rebuilt client scene would never learn them: forget what was sent and let the next
+# snapshot rows resend them (statics are idempotent on the clients that already have them).
+func bt_on_readmit(player_index : int) -> void:
+	_enemy_statics_sent.clear()
+	_statics_fresh.clear()
+	if player_index >= 0 and player_index < player_in_scene.size():
+		player_in_scene[player_index] = false
+
+
+# Client: first frame of a Main scene created by a RESYNC. The wave timer is driven by the
+# snapshots (WAVE_TIME); only the death state needs replaying.
+func _bt_apply_resync() -> void:
+	if not in_multiplayer_game or steam_connection.is_host():
+		return
+	var resync : Dictionary = steam_connection.take_resync_for("main")
+	if resync.empty():
+		return
+	if bool(resync.get("ROUND_STARTED", false)):
+		waiting_to_start_round = false
+	for idx in resync.get("DEAD", []):
+		if idx >= 0 and idx < _players.size():
+			var p = _players[idx]
+			if is_instance_valid(p) and not p.dead:
+				p.die(Entity.DieArgs.new())
+	print("BTREJOIN main rebuilt wave=%d dead=%s" % [RunData.current_wave, str(resync.get("DEAD", []))])

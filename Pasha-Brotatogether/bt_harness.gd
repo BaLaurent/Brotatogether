@@ -133,6 +133,13 @@ var _dil_wave := -1
 # player is dead, the host's clean_up_room -> send_run_ended -> end-run screen on both
 # machines. e.g. --bt-die-at=2:0,3:0,3:1 : host dies wave 2; run ends wave 3.
 var _die_at := {}        # wave -> [player idx, ...]
+# --bt-drop-at=<wave>:<sec>[,<wave>:shop:<sec>...] (CLIENT only): <sec> seconds after the Main
+# scene of wave <wave> starts receiving snapshots (or, with "shop", after that wave's shop opens
+# and its first state landed), drop the relay link without telling anyone (close(false): no BYE,
+# exactly what a lost connection looks like) and let SteamConnection's mid-run reconnect take
+# over. e.g. --bt-drop-at=2:5 on the third player: logs BTREJOIN lost/ok, host logs readmit.
+var _drop_at := {}       # wave -> {"sec": float, "shop": bool}
+var _drop_t0 := {}       # scene instance id -> ticks_msec when its drop clock started
 var _pl_dead := {}       # player index -> dead at the last heartbeat (DIED/REVIVED lines)
 var _mortal := false     # --bt-mortal: players can actually die (no DebugService.invulnerable)
 # --bt-pd-test (both machines): scripted Primal Dread actions for the client seat, the test
@@ -232,6 +239,14 @@ func _ready() -> void:
 						_die_at[w] = []
 					_die_at[w].push_back(int(wi[1]))
 			print("BTHARNESS die-at armed: %s" % str(_die_at))
+		elif a.begins_with("--bt-drop-at="):
+			for spec in a.substr(13).split(","):
+				var parts = spec.split(":")
+				if parts.size() == 2:
+					_drop_at[int(parts[0])] = {"sec": float(parts[1]), "shop": false}
+				elif parts.size() == 3 and parts[1] == "shop":
+					_drop_at[int(parts[0])] = {"sec": float(parts[2]), "shop": true}
+			print("BTHARNESS drop-at armed: %s" % str(_drop_at))
 		elif a.begins_with("--bt-danger="):
 			_danger = int(a.substr(12))
 			print("BTHARNESS danger override: element %d" % _danger)
@@ -298,6 +313,7 @@ func _process(_delta: float) -> void:
 	if not _traced:
 		_traced = true
 		_connect_traces(sc)
+	_drop_tick(sc)
 	if not _acted:
 		var scene = get_tree().current_scene
 		if scene != null and scene.name == "TitleScreen":
@@ -1667,3 +1683,31 @@ func _bt_trace_reset() -> void:
 	if f.open(COMBINE_TRACE_PATH, File.WRITE) == OK:
 		f.store_line("=== bt_combine trace opened ===")
 		f.close()
+
+
+# --bt-drop-at (see above). Client only.
+func _drop_tick(sc) -> void:
+	if _drop_at.empty() or sc.is_host() or get_tree().paused:
+		return
+	var wave = RunData.current_wave
+	if not _drop_at.has(wave):
+		return
+	var scene = get_tree().current_scene
+	if scene == null:
+		return
+	var spec : Dictionary = _drop_at[wave]
+	if spec["shop"]:
+		if not ("waiting_to_start_shop" in scene) or scene.waiting_to_start_shop:
+			return
+	elif not ("_last_state_seq" in scene) or scene._last_state_seq <= 0:
+		return
+	var sid = scene.get_instance_id()
+	var now = OS.get_ticks_msec()
+	if not _drop_t0.has(sid):
+		_drop_t0[sid] = now
+	if now - int(_drop_t0[sid]) < int(float(spec["sec"]) * 1000.0):
+		return
+	_drop_at.erase(wave)
+	print("BTHARNESS drop-at: dropping the relay link at wave %d (%s)" % [wave, _wall_clock()])
+	sc.relay.close(false)
+	sc.relay.emit_signal("connection_lost")
