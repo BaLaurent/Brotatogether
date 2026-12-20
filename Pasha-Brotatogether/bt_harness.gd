@@ -818,12 +818,13 @@ func _ap_shop(sc, scene) -> void:
 	if _local_idx < pc and scene.has_method("_on_GoButton_pressed"):
 		if _shop_buy:
 			_shop_buy_and_reroll(scene)
+			_shop_focus_walk(scene)
 		if _shop_hold > 0.0:
 			yield(get_tree().create_timer(_shop_hold), "timeout")
 			if not is_instance_valid(scene) or scene != get_tree().current_scene:
 				return
 		if _shop_buy:
-			_print_shop_state()
+			_print_shop_state(scene)
 		scene._on_GoButton_pressed(_local_idx)
 		print("BTHARNESS autoplay shop: GO pressed for player %d" % _local_idx)
 
@@ -831,6 +832,13 @@ func _ap_shop(sc, scene) -> void:
 # --bt-shop-buy: the local player buys its cheapest affordable shop offer (as a click on its
 # buy button does) and rerolls once, so buys and rerolls cross the network every shop.
 func _shop_buy_and_reroll(scene) -> void:
+	# A client shop refuses actions until the host's first shop state arrives.
+	var waited = 0
+	while is_instance_valid(scene) and scene.get("waiting_to_start_shop") == true and waited < 50:
+		yield(get_tree().create_timer(0.1), "timeout")
+		waited += 1
+	if not is_instance_valid(scene) or scene != get_tree().current_scene:
+		return
 	var container = scene._get_shop_items_container(_local_idx)
 	var best = null
 	for shop_item in container._shop_items:
@@ -845,16 +853,39 @@ func _shop_buy_and_reroll(scene) -> void:
 	scene._on_RerollButton_pressed(_local_idx)
 
 
-# Every peer prints the same line at the end of the hold; they must all agree.
-func _print_shop_state() -> void:
+# --bt-shop-buy: moves the local cursor the way navigation does (through the focus emulator):
+# onto a shop offer, then onto an owned weapon, so both focus kinds cross the network.
+func _shop_focus_walk(scene) -> void:
+	yield(get_tree().create_timer(2.0), "timeout")
+	if not is_instance_valid(scene) or scene != get_tree().current_scene:
+		return
+	var offers = scene._bt_shop_item_nodes(_local_idx)
+	if not offers.empty():
+		Utils.focus_player_control(offers[offers.size() - 1]._button, _local_idx)
+	yield(get_tree().create_timer(2.0), "timeout")
+	if not is_instance_valid(scene) or scene != get_tree().current_scene:
+		return
+	var weapons = scene._get_gear_container(_local_idx).weapons_container._elements.get_children()
+	if not weapons.empty():
+		Utils.focus_player_control(weapons[weapons.size() - 1], _local_idx)
+	yield(get_tree(), "idle_frame")   # focus_player_control assigns deferred
+	if is_instance_valid(scene):
+		print("BTSHOPFOCUSSET wave=%d idx=%d own=%s" % [RunData.current_wave, _local_idx, str(scene._focus_dictionary_for_player(_local_idx))])
+
+
+# Every peer prints the same lines at the end of the hold; they must all agree.
+func _print_shop_state(scene) -> void:
 	var items = []
 	var weapons = []
 	var gold = []
+	var focus = []
 	for p in RunData.get_player_count():
 		items.push_back(RunData.get_player_items(p).size())
 		weapons.push_back(RunData.get_player_weapons(p).size())
 		gold.push_back(RunData.get_player_gold(p))
+		focus.push_back(scene._focus_dictionary_for_player(p))
 	print("BTSHOPSTATE wave=%d items=%s weapons=%s gold=%s" % [RunData.current_wave, str(items), str(weapons), str(gold)])
+	print("BTSHOPFOCUS wave=%d focus=%s" % [RunData.current_wave, str(focus)])
 
 
 func _curse_gift_tick(scene) -> void:
