@@ -26,31 +26,62 @@ Désinstaller : supprime `override.cfg` et `mods/Pasha-Brotatogether.zip` du dos
 
 ## Mise à jour (FR)
 
-Quand une nouvelle version sort, **tout le monde** doit la mettre à jour, sinon la connexion est
-refusée. Pas besoin de désinstaller l'ancienne : la nouvelle la remplace.
+Il y a une nouvelle version ? **Tout le monde** doit la mettre. Sinon, on ne peut pas jouer ensemble.
 
-1. **Ferme Brotato** s'il est ouvert.
-2. Télécharge le nouveau `Brotatogether-Relay-<version>.zip` depuis
-   [cette page](https://github.com/BaLaurent/Brotatogether/releases/latest) (tout en bas, rubrique
-   « Assets », clique sur le fichier `.zip`). Il arrive dans ton dossier **Téléchargements**.
-3. Ouvre le dossier du jeu : dans Steam, clic droit sur **Brotato** > **Gérer** >
-   **Parcourir les fichiers locaux**. Une fenêtre s'ouvre, tu dois y voir `Brotato.exe`.
-4. Dans **Téléchargements**, double-clique le zip pour l'ouvrir. Appuie sur **Ctrl + A** (tout
-   sélectionner) puis **Ctrl + C** (copier).
-5. Va dans la fenêtre du dossier du jeu (étape 3), clique dans un espace vide, puis appuie sur
-   **Ctrl + V** (coller).
-6. Windows demande quoi faire des fichiers qui existent déjà : choisis **« Remplacer les fichiers dans
-   la destination »**. C'est normal, c'est ce qui installe la nouvelle version.
-7. Dans le dossier du jeu, double-clique **`install-windows.bat`**. Une fenêtre noire s'ouvre et
-   affiche « Brotatogether Relay installed » : appuie sur une touche pour la fermer.
-   - Si Windows affiche « Windows a protégé votre ordinateur » : clique **Informations
-     complémentaires**, puis **Exécuter quand même**.
-   - Sur Linux, lance `./install-linux.sh` à la place.
-8. Relance Brotato depuis Steam. C'est fini.
+Suis les étapes **une par une**, dans l'ordre. Ne saute aucune étape.
 
-Toujours un message d'erreur qui parle de version ou de mods en rejoignant ? Quelqu'un n'a pas la
-même version : vérifiez que tout le monde a téléchargé **le même** fichier zip (le numéro de version
-est dans son nom) et refait les étapes 1 à 8.
+**Étape 1 : ferme le jeu.**
+Si Brotato est ouvert, quitte-le.
+
+**Étape 2 : télécharge le nouveau fichier.**
+- Clique sur ce lien : https://github.com/BaLaurent/Brotatogether/releases/latest
+- Descends tout en bas de la page. Tu vois le mot **Assets**.
+- Sous **Assets**, clique sur le fichier dont le nom commence par **`Brotatogether-Relay-`**.
+- ⚠️ **Ne clique PAS** sur « Source code ». Ce n'est pas le bon.
+- Le fichier se télécharge. Il va dans ton dossier **Téléchargements**.
+
+**Étape 3 : ouvre le dossier du jeu.**
+- Ouvre **Steam**.
+- Dans ta liste de jeux, fais un **clic droit** sur **Brotato**.
+- Clique sur **Gérer**.
+- Clique sur **Parcourir les fichiers locaux**.
+- Une fenêtre s'ouvre. Tu dois y voir **Brotato** (ou **Brotato.exe**). Si oui, c'est le bon dossier.
+- **Laisse cette fenêtre ouverte.**
+
+**Étape 4 : copie le contenu du fichier téléchargé.**
+- Ouvre ton dossier **Téléchargements**.
+- **Double-clique** sur le fichier **`Brotatogether-Relay-...`** de l'étape 2. Il s'ouvre et montre
+  plusieurs fichiers.
+- Appuie sur la touche **Ctrl** et, sans la lâcher, appuie sur **A**. Tout devient bleu.
+- Appuie sur la touche **Ctrl** et, sans la lâcher, appuie sur **C**. Ça copie.
+
+**Étape 5 : colle dans le dossier du jeu.**
+- Retourne dans la fenêtre du dossier du jeu (étape 3).
+- Clique **une fois** dans un espace blanc de la fenêtre (pas sur un fichier).
+- Appuie sur la touche **Ctrl** et, sans la lâcher, appuie sur **V**. Ça colle.
+
+**Étape 6 : remplace les anciens fichiers.**
+- Windows ouvre une petite fenêtre qui dit que les fichiers existent déjà.
+- Clique sur **« Remplacer les fichiers dans la destination »**.
+- C'est normal, ce n'est pas grave. C'est comme ça qu'on met la nouvelle version.
+
+**Étape 7 : lance l'installation.**
+- Dans le dossier du jeu, trouve **`install-windows`** (son icône est une petite roue dentée).
+- **Double-clique** dessus.
+- Si une fenêtre bleue dit « Windows a protégé votre ordinateur » : clique sur **Informations
+  complémentaires**, puis sur **Exécuter quand même**. C'est normal.
+- Une fenêtre noire s'ouvre et écrit **« Brotatogether Relay installed »**.
+- Appuie sur n'importe quelle touche du clavier. La fenêtre noire se ferme.
+- (Sur Linux : lance `./install-linux.sh` à la place.)
+
+**Étape 8 : joue !**
+Lance Brotato depuis Steam. C'est fini. 🎉
+
+**Ça ne marche pas ?**
+Si un message d'erreur parle de « version » ou de « mods » quand tu rejoins la partie, c'est que
+quelqu'un n'a pas la même version que les autres. Regardez tous le nom du fichier téléchargé à
+l'étape 2 : le numéro doit être **le même pour tout le monde**. Celui qui a un numéro différent
+recommence depuis l'étape 1.
 
 ## Install (EN)
 
@@ -73,33 +104,60 @@ Uninstall: delete `override.cfg` and `mods/Pasha-Brotatogether.zip` from the gam
 
 ## Update (EN)
 
-When a new version comes out, **everyone** must update, otherwise the connection is refused. No need
-to uninstall the old one: the new one replaces it.
+Is there a new version? **Everyone** must install it. Otherwise you cannot play together.
 
-1. **Close Brotato** if it is running.
-2. Download the new `Brotatogether-Relay-<version>.zip` from
-   [this page](https://github.com/BaLaurent/Brotatogether/releases/latest) (at the bottom, under
-   "Assets", click the `.zip` file). It lands in your **Downloads** folder.
-3. Open the game folder: in Steam, right click **Brotato** > **Manage** > **Browse local files**. A
-   window opens and you should see `Brotato.exe` in it.
-4. In **Downloads**, double-click the zip to open it. Press **Ctrl + A** (select all), then
-   **Ctrl + C** (copy).
-5. Go to the game folder window (step 3), click on an empty spot, then press **Ctrl + V** (paste).
-6. Windows asks what to do with files that already exist: pick **"Replace the files in the
-   destination"**. That is expected, it is what installs the new version.
-7. In the game folder, double-click **`install-windows.bat`**. A black window opens and says
-   "Brotatogether Relay installed": press any key to close it.
-   - If Windows shows "Windows protected your PC": click **More info**, then **Run anyway**.
-   - On Linux, run `./install-linux.sh` instead.
-8. Start Brotato from Steam again. Done.
+Follow the steps **one by one**, in order. Do not skip any step.
 
-Still an error mentioning a version or mods when joining? Someone has a different version: check
-that everyone downloaded **the same** zip file (the version number is in its name) and redo steps 1
-to 8.
+**Step 1: close the game.**
+If Brotato is open, quit it.
 
-The Steam build of Brotato only loads mods from subscribed Workshop items, so the release ships an
-`override.cfg` that swaps in `loader/brotatogether_loader.gd`, which also loads zips from the game's
-`mods/` folder.
+**Step 2: download the new file.**
+- Click this link: https://github.com/BaLaurent/Brotatogether/releases/latest
+- Scroll all the way down. You see the word **Assets**.
+- Under **Assets**, click the file whose name starts with **`Brotatogether-Relay-`**.
+- ⚠️ Do **NOT** click "Source code". That is the wrong one.
+- The file downloads. It goes into your **Downloads** folder.
+
+**Step 3: open the game folder.**
+- Open **Steam**.
+- In your game list, **right click** on **Brotato**.
+- Click **Manage**.
+- Click **Browse local files**.
+- A window opens. You should see **Brotato** (or **Brotato.exe**) in it. If yes, it is the right folder.
+- **Keep this window open.**
+
+**Step 4: copy what is inside the downloaded file.**
+- Open your **Downloads** folder.
+- **Double-click** the **`Brotatogether-Relay-...`** file from step 2. It opens and shows several files.
+- Hold the **Ctrl** key and press **A**. Everything turns blue.
+- Hold the **Ctrl** key and press **C**. This copies.
+
+**Step 5: paste into the game folder.**
+- Go back to the game folder window (step 3).
+- Click **once** on an empty white spot in the window (not on a file).
+- Hold the **Ctrl** key and press **V**. This pastes.
+
+**Step 6: replace the old files.**
+- Windows opens a small window saying the files already exist.
+- Click **"Replace the files in the destination"**.
+- This is normal, nothing bad happens. This is how the new version gets in.
+
+**Step 7: run the installer.**
+- In the game folder, find **`install-windows`** (its icon is a small gear).
+- **Double-click** it.
+- If a blue window says "Windows protected your PC": click **More info**, then **Run anyway**. This is
+  normal.
+- A black window opens and says **"Brotatogether Relay installed"**.
+- Press any key on the keyboard. The black window closes.
+- (On Linux: run `./install-linux.sh` instead.)
+
+**Step 8: play!**
+Start Brotato from Steam. You are done. 🎉
+
+**It does not work?**
+If an error message mentions "version" or "mods" when you join, someone does not have the same
+version as the others. Everyone looks at the name of the file downloaded in step 2: the number must
+be **the same for everyone**. Whoever has a different number starts again from step 1.
 
 ## Layout
 
@@ -109,6 +167,10 @@ The Steam build of Brotato only loads mods from subscribed Workshop items, so th
 - `tools/`: build, release, lint, relay test/deploy, and the omabox E2E scripts.
 
 ## Development
+
+The Steam build of Brotato only loads mods from subscribed Workshop items, so the release ships an
+`override.cfg` that swaps in `loader/brotatogether_loader.gd`, which also loads zips from the game's
+`mods/` folder.
 
 ```sh
 python3 tools/build_mod.py         # dist/Pasha-Brotatogether.zip
