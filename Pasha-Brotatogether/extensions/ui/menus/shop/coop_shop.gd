@@ -58,8 +58,7 @@ var is_self_call = false
 var player_in_scene = [true, false, false, false]
 var waiting_to_start_shop = false
 
-var focusing_reroll_button = false
-var focusing_go_button = false
+var _bt_last_sent_focus := ""
 
 # Force clients to update their focus, this syncs up focus after inventory
 # changes (buys, discards, etc) and prevents the client focus from disappearing
@@ -528,7 +527,10 @@ func _update_shop(shop_dictionary : Dictionary) -> void:
 				checkmark.hide()
 
 		if not can_update:
-#			print_debug("skipping update for player ", player_index)
+			# The host moves a seat's cursor itself after that seat's buys (the game's positional
+			# refocus). When its view of my cursor differs from mine, send mine again.
+			if is_me and player_dict.has("FOCUS") and to_json(player_dict["FOCUS"]) != to_json(_focus_dictionary_for_player(player_index)):
+				_bt_last_sent_focus = ""
 			continue
 
 		Utils.get_focus_emulator(player_index)._clear_focused_control()
@@ -580,7 +582,9 @@ func _update_shop(shop_dictionary : Dictionary) -> void:
 		_get_shop_items_container(player_index).set_shop_items(_shop_items[player_index])
 
 		if player_dict.has("FOCUS"):
-			_set_client_focus_for_player(player_dict["FOCUS"], player_index)
+			# Deferred: set_shop_items queues the game's own (positional) refocus, which would
+			# otherwise land after ours and leave this player's cursor on a different offer.
+			call_deferred("_set_client_focus_for_player", player_dict["FOCUS"], player_index)
 		else:
 			print_debug("WARN - missing focus for player ", player_index, " ", player_dict)
 
@@ -1095,25 +1099,19 @@ func _bt_report_focus_miss(focus_dict : Dictionary, player_index : int) -> void:
 		steam_connection.send_message(SteamConnectionScript.MessageType.MESSAGE_TYPE_SHOP_RESYNC_REQUEST, {}, 0)
 
 
-# Process time check for focusing reroll or go buttons which don't have
-# exisiting connected functions
+# Every frame: when the local player's cursor lands somewhere new, tell the others. Focus
+# handlers already send on most moves, but some moves never reach them (reroll and GO have no
+# focus signal; the game's deferred refocus after a buy lands after the state was sent).
 func _check_for_focus_change() -> void:
+	if waiting_to_start_shop:
+		return
 	var player_index : int = steam_connection.get_my_index()
-	var focused_control = Utils.get_focus_emulator(player_index).focused_control
-
-	if focused_control == _get_reroll_button(player_index):
-		if not focusing_reroll_button and not waiting_to_start_shop:
-			steam_connection.shop_focus_inventory_element(_focus_dictionary_for_player(player_index))
-		focusing_reroll_button = true
-	else:
-		focusing_reroll_button = false
-
-	if focused_control == _get_go_button(player_index):
-		if not focusing_go_button and not waiting_to_start_shop:
-			steam_connection.shop_focus_inventory_element(_focus_dictionary_for_player(player_index))
-		focusing_go_button = true
-	else:
-		focusing_go_button = false
+	var focus_dict := _focus_dictionary_for_player(player_index)
+	var focus_key := to_json(focus_dict)
+	if focus_key == _bt_last_sent_focus:
+		return
+	_bt_last_sent_focus = focus_key
+	steam_connection.shop_focus_inventory_element(focus_dict)
 
 
 func _client_shop_reroll(player_index : int) -> void:

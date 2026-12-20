@@ -32,6 +32,7 @@ for p in $(seq 1 "$PLAYERS"); do
 	[ "$p" = 1 ] && role="--bt-host --bt-wait-peers=$PLAYERS"
 	extra_var="EXTRA_P$p"
 	flags="--bt-relay=$RELAY --bt-room=$ROOM --bt-name=P$p $role --bt-autoplay --bt-char=${CHARS[$((p - 1))]} ${!extra_var:-}"
-	omabox run -d -- sh -c "XDG_DATA_HOME=\$HOME/bt/p$p/share SteamAppId=1942280 \$HOME/game/Brotato.x86_64 $flags" >/dev/null
+	# stdbuf: Godot block-buffers stdout when it is not a tty, which delays the log lines.
+	omabox run -d -- sh -c "XDG_DATA_HOME=\$HOME/bt/p$p/share SteamAppId=1942280 stdbuf -oL -eL \$HOME/game/Brotato.x86_64 $flags" >/dev/null
 	echo "started P$p: $flags"
 done
