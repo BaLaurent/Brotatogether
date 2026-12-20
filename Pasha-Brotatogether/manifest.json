@@ -1,18 +1,23 @@
 {
 	"name": "Brotatogether",
 	"namespace": "Pasha",
-	"version_number": "1.6.12",
-	"description": "Wanna Brotato with your bros?",
+	"version_number": "2.0.0",
+	"description": "Brotato online co-op through a relay server (room code). Fork of Brotatogether.",
 	"website_url": "",
 	"dependencies": [],
 	"extra": {
 		"godot": {
 			"incompatibilities": [],
-			"authors": ["Pasha"],
-			"compatible_mod_loader_version": ["6.0.0"],
-			"compatible_game_version": ["1.2.0.1"],
-			"config_defaults": {
-			}
+			"authors": [
+				"Pasha"
+			],
+			"compatible_mod_loader_version": [
+				"6.3.0"
+			],
+			"compatible_game_version": [
+				"1.2.0.7"
+			],
+			"config_defaults": {}
 		}
 	}
 }
