@@ -22,17 +22,8 @@ func _ready():
 	buttons_node.add_child_below_node(buttons_node.get_children()[0], multiplayer_button)
 	buttons_node.move_child(multiplayer_button, 0)
 
-	remove_game_controller()
-	
 	$"/root/BrotogetherOptions".joining_multiplayer_lobby = false
 	$"/root/BrotogetherOptions".is_solo_test = false
-
-	# Started by Steam from an invite or a friend's "Join game" (+connect_lobby <id>): go straight
-	# to that lobby. Consumed once; later visits to the main menu do nothing.
-	var steam_connection = get_node_or_null("/root/SteamConnection")
-	if steam_connection != null and steam_connection.has_method("consume_launch_invite"):
-		steam_connection.call_deferred("consume_launch_invite")
-	
 
 func init() -> void:
 	.init()
@@ -44,8 +35,3 @@ func init() -> void:
 
 func _on_MultiplayerButton_pressed():
 	var _error = get_tree().change_scene("res://mods-unpacked/Pasha-Brotatogether/ui/multiplayer_menu.tscn")
-
-func remove_game_controller():
-	if $"/root".has_node("GameController"):
-		var game_controller = $"/root/GameController"
-		$"/root".remove_child(game_controller)

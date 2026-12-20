@@ -12,3 +12,4 @@ data_*/
 .ref/
 .tools/
 dist/
+__pycache__/

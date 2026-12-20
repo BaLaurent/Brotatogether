@@ -1,6 +1,12 @@
 extends "res://ui/menus/shop/coop_shop.gd"
 const BT_VERBOSE := false   # per-shop BTSTATS stat dumps (two-machine debugging only)
 const CarouselKeys = preload("res://mods-unpacked/Pasha-Brotatogether/ui/shop/carousel_keys.gd")
+const SteamConnectionScript = preload("res://mods-unpacked/Pasha-Brotatogether/steam_connection.gd")
+
+# Shop item strings on the wire are the item id, suffixed "#<n>" for the n-th (n > 0) shop
+# item with that same id in the container, so duplicates stay addressable.
+const SHOP_ITEM_OCC_SEPARATOR := "#"
+const RESYNC_INTERVAL_MS := 1000
 
 # Every stat key the shop stat panels display (stats_container.tscn exports, lowercased
 # the way StatContainer hashes them). The HOST ships Utils.get_stat for each of these
@@ -43,7 +49,9 @@ func _bt_refresh_affordability_all() -> void:
 
 var in_multiplayer_game = false
 
-# If true, the steam logic will be skipped to avoid duplicate rpc chains.
+# True while a REMOTE player's focus is being applied to its emulator, so the focus signal that
+# fires synchronously is not echoed back to the network. Only _bt_move_focus / _bt_clear_focus
+# set it, and they always reset it right after the guarded call.
 var is_self_call = false
 
 var player_in_scene = [true, false, false, false]
@@ -56,6 +64,10 @@ var focusing_go_button = false
 # changes (buys, discards, etc) and prevents the client focus from disappearing
 var pending_force_focus = []
 
+var _bt_last_resync_request_ms := -RESYNC_INTERVAL_MS
+var _bt_last_miss_log_ms := -RESYNC_INTERVAL_MS
+var _bt_resync_served_ms := {}
+
 
 func _ready():
 	steam_connection = $"/root/SteamConnection"
@@ -64,6 +76,8 @@ func _ready():
 	in_multiplayer_game = brotatogether_options.in_multiplayer_game
 
 	if in_multiplayer_game:
+		print("BTSHOP enter wave=%d idx=%d" % [RunData.current_wave, steam_connection.get_my_index()])
+		steam_connection.connect("net_message", self, "_on_net_message")
 		waiting_to_start_shop = true
 		# Initial affordability tint (reroll button opened dark from stale local gold).
 		call_deferred("_bt_refresh_affordability_all")
@@ -125,20 +139,30 @@ func _client_status_received(client_data : Dictionary, player_index : int) -> vo
 func _on_element_focused(element: InventoryElement, player_index: int)->void :
 	._on_element_focused(element,player_index)
 
-	if in_multiplayer_game:
-		if is_self_call:
-			is_self_call = false
-		else:
-			var focus_string = _dictionary_for_focus_inventory_element(element, player_index)
-			steam_connection.shop_focus_inventory_element(focus_string)
+	if in_multiplayer_game and not is_self_call:
+		steam_connection.shop_focus_inventory_element(_dictionary_for_focus_inventory_element(element, player_index))
+
+
+func _on_net_message(message_type : int, _data : Dictionary, sender_index : int) -> void:
+	if message_type != SteamConnectionScript.MessageType.MESSAGE_TYPE_SHOP_RESYNC_REQUEST:
+		return
+	if steam_connection.is_host() and sender_index >= 0 and not waiting_to_start_shop:
+		_bt_serve_resync(sender_index)
+
+
+# Host: re-send the shop state to the requesting player (the broadcast also refreshes every other
+# peer's view of that player). At most once per second per player.
+func _bt_serve_resync(player_index : int) -> void:
+	var now := OS.get_ticks_msec()
+	if now - _bt_resync_served_ms.get(player_index, -RESYNC_INTERVAL_MS) < RESYNC_INTERVAL_MS:
+		return
+	_bt_resync_served_ms[player_index] = now
+	send_shop_state([player_index])
 
 
 func _client_shop_focus_updated(shop_item_string : String, player_index : int) -> void:
-	is_self_call = true
-
-	var shop_item : ShopItem = _shop_item_for_string(shop_item_string, player_index)
-	if shop_item:
-		Utils.get_focus_emulator(player_index).focused_control = shop_item._button
+	var parts := _bt_split_shop_item_string(shop_item_string)
+	_set_client_focus_for_player({"TYPE": "SHOP_ITEM", "ID": parts[0], "OCC": parts[1]}, player_index)
 
 
 func _on_shop_item_focused(shop_item: ShopItem, player_index : int) -> void:
@@ -148,9 +172,7 @@ func _on_shop_item_focused(shop_item: ShopItem, player_index : int) -> void:
 			return
 		._on_shop_item_focused(shop_item, player_index)
 		_bt_hide_offpage_popup(player_index)   # the popup manager just displayed it
-		if is_self_call:
-			is_self_call = false
-		elif is_me or steam_connection.is_host():
+		if not is_self_call and (is_me or steam_connection.is_host()):
 			var players_to_force = pending_force_focus.duplicate()
 			pending_force_focus.clear()
 			steam_connection.shop_item_focused(_string_for_shop_item(shop_item), players_to_force)
@@ -372,7 +394,7 @@ func _client_shop_unlock_item(item_string : String, player_index : int) -> void:
 
 func send_shop_state(changed_shop_player_indeces : Array = []) -> void:
 	var result_dict : Dictionary = {}
-	var abyssal_dlc = ItemService.get_dlc_data_by_id("abyssal_terrors")
+	var abyssal_dlc = ProgressData.is_dlc_available("abyssal_terrors")
 
 	var players_array = []
 	var player_count: int = RunData.get_player_count()
@@ -429,9 +451,15 @@ func send_shop_state(changed_shop_player_indeces : Array = []) -> void:
 		# other reliable correction -- unlike gold/effects/items, which this shop packet already
 		# re-syncs. Include them so a dropped wave-end snapshot can't leave the client showing a
 		# stale xp bar / level through the whole shop. (UNVALIDATED 2026-09-04.)
-		player_dict["CURRENT_XP"] = RunData.players_data[player_index].current_xp
-		player_dict["NEXT_LEVEL_XP"] = RunData.get_next_level_xp_needed(player_index)
-		player_dict["CURRENT_LEVEL"] = RunData.players_data[player_index].current_level
+		var current_xp = RunData.players_data[player_index].current_xp
+		if current_xp != null:
+			player_dict["CURRENT_XP"] = current_xp
+		var next_level_xp = RunData.get_next_level_xp_needed(player_index)
+		if next_level_xp != null:
+			player_dict["NEXT_LEVEL_XP"] = next_level_xp
+		var current_level = RunData.players_data[player_index].current_level
+		if current_level != null:
+			player_dict["CURRENT_LEVEL"] = current_level
 		# Host-authoritative effective stats (base+temp+linked, i.e. what the host's own
 		# panels show) so clients can display true stats for remote players out of combat.
 		if steam_connection.is_host():
@@ -585,10 +613,17 @@ func _update_shop(shop_dictionary : Dictionary) -> void:
 
 		# Reliable xp/level backstop (see send side). .has() guard keeps compatibility with a host
 		# that predates these fields; xp_added refreshes the client's xp bar / level display.
-		if player_dict.has("CURRENT_XP"):
-			RunData.players_data[player_index].current_xp = player_dict["CURRENT_XP"]
-			RunData.players_data[player_index].current_level = player_dict.get("CURRENT_LEVEL", RunData.players_data[player_index].current_level)
-			RunData.emit_signal("xp_added", player_dict["CURRENT_XP"], player_dict.get("NEXT_LEVEL_XP", 0), player_index)
+		var synced_xp = player_dict.get("CURRENT_XP")
+		if synced_xp != null:
+			var synced_run_data = RunData.players_data[player_index]
+			synced_run_data.current_xp = synced_xp
+			var synced_level = player_dict.get("CURRENT_LEVEL")
+			if synced_level != null:
+				synced_run_data.current_level = synced_level
+			var synced_next_xp = player_dict.get("NEXT_LEVEL_XP")
+			if synced_next_xp == null:
+				synced_next_xp = RunData.get_next_level_xp_needed(player_index)
+			RunData.emit_signal("xp_added", synced_xp, synced_next_xp, player_index)
 
 		# Host-authoritative stats for ALL players (see send side): store on the Utils
 		# extension, whose get_stat serves them to every stats panel. This includes our
@@ -626,7 +661,7 @@ func _dictionary_for_inventory_item(inventory_element : InventoryElement) -> Dic
 		"NUMBER" : inventory_element.current_number,
 	}
 
-	var dlc = ItemService.get_dlc_data_by_id("abyssal_terrors")
+	var dlc = ProgressData.is_dlc_available("abyssal_terrors")
 	if dlc:
 		if item_data.is_cursed:
 			item_dict["CURSED"] = true
@@ -637,61 +672,145 @@ func _dictionary_for_inventory_item(inventory_element : InventoryElement) -> Dic
 
 
 func _client_focused_inventory_element(data : Dictionary, player_index : int) -> void:
-	var focused_element = _focus_inventory_item_for_dictionary(data, player_index)
-
-	is_self_call = true
-	Utils.get_focus_emulator(player_index).focused_control = focused_element
+	_set_client_focus_for_player(data, player_index)
 
 
+# Focus targets are addressed by content, never by position: the two sides' containers are built
+# independently and a positional index drifts as soon as one differs. SHOP_ITEM, WEAPON and ITEM
+# carry the element id plus OCC, its occurrence index among the same-id elements of that
+# container. An empty dictionary means "no focus".
 func _dictionary_for_focus_inventory_element(element: InventoryElement, player_index : int) -> Dictionary:
-	var gear_container : PlayerGearContainer = _get_gear_container(player_index)
+	return _bt_focus_dict_for_control(element, player_index)
 
-	var weapons : Array = gear_container.weapons_container._elements.get_children()
-	for weapon_index in weapons.size():
-		if element == weapons[weapon_index]:
+
+func _bt_focus_dict_for_control(control, player_index : int) -> Dictionary:
+	if control == null or not is_instance_valid(control):
+		return {}
+
+	for shop_item in _bt_shop_item_nodes(player_index):
+		if shop_item._button == control:
 			return {
-				"TYPE" : "WEAPON",
-				"INDEX" : weapon_index
+				"TYPE" : "SHOP_ITEM",
+				"ID" : shop_item.item_data.my_id,
+				"OCC" : _bt_shop_item_occurrence(shop_item),
 			}
+
+	var gear_container : PlayerGearContainer = _get_gear_container(player_index)
+	var weapons : Array = gear_container.weapons_container._elements.get_children()
+	var weapon_occurrence := _bt_inventory_occurrence(weapons, control)
+	if weapon_occurrence >= 0:
+		return {
+			"TYPE" : "WEAPON",
+			"ID" : control.item.my_id,
+			"OCC" : weapon_occurrence,
+		}
 
 	var items : Array = gear_container.items_container._elements.get_children()
-	for item_index in items.size():
-		if element == items[item_index]:
-			return {
-				"TYPE" : "ITEM",
-				"INDEX" : item_index
-			}
+	var item_occurrence := _bt_inventory_occurrence(items, control)
+	if item_occurrence >= 0:
+		return {
+			"TYPE" : "ITEM",
+			"ID" : control.item.my_id,
+			"OCC" : item_occurrence,
+		}
+
+	if control == _get_go_button(player_index):
+		return {"TYPE" : "GO"}
+
+	if control == _get_reroll_button(player_index):
+		return {"TYPE" : "REROLL"}
 
 	return {}
 
 
+# Occurrence index of `element` among the elements of `elements` that hold the same item id, or
+# -1 when it is not one of them.
+func _bt_inventory_occurrence(elements : Array, element) -> int:
+	if not elements.has(element) or element.item == null:
+		return -1
+	var item_id = element.item.my_id
+	var occurrence := 0
+	for other in elements:
+		if other == element:
+			break
+		if other.item != null and other.item.my_id == item_id:
+			occurrence += 1
+	return occurrence
+
+
+func _bt_find_inventory_element(elements : Array, item_id : String, occurrence : int):
+	var seen := 0
+	for element in elements:
+		if element.item != null and element.item.my_id == item_id:
+			if seen == occurrence:
+				return element
+			seen += 1
+	return null
+
+
+# The ShopItem nodes of a player's shop that currently hold an item, in container order.
+func _bt_shop_item_nodes(player_index : int) -> Array:
+	var shop_items : Array = []
+	for child in _get_shop_items_container(player_index).get_children():
+		if child is ShopItem and child.item_data != null:
+			shop_items.push_back(child)
+	return shop_items
+
+
+func _bt_shop_item_occurrence(shop_item : ShopItem) -> int:
+	var occurrence := 0
+	for sibling in shop_item.get_parent().get_children():
+		if sibling == shop_item:
+			break
+		if sibling is ShopItem and sibling.item_data != null and sibling.item_data.my_id == shop_item.item_data.my_id:
+			occurrence += 1
+	return occurrence
+
+
+func _bt_shop_item_by_id(item_id : String, occurrence : int, player_index : int, is_meca = null) -> ShopItem:
+	var matches : Array = []
+	for shop_item in _bt_shop_item_nodes(player_index):
+		if shop_item.item_data.my_id == item_id:
+			matches.push_back(shop_item)
+	if matches.empty():
+		return null
+
+	var target : ShopItem = matches[occurrence] if occurrence >= 0 and occurrence < matches.size() else matches[0]
+	if is_meca == null or target.item_data.is_meca == is_meca:
+		return target
+	for candidate in matches:
+		if candidate.item_data.is_meca == is_meca:
+			return candidate
+	return target
+
+
+func _bt_split_shop_item_string(shop_item_string : String) -> Array:
+	var separator_at := shop_item_string.find_last(SHOP_ITEM_OCC_SEPARATOR)
+	if separator_at < 0:
+		return [shop_item_string, 0]
+	return [shop_item_string.substr(0, separator_at), int(shop_item_string.substr(separator_at + 1))]
+
+
+# Returns the focusable control a focus dictionary names, or null when this side has no such
+# control (yet).
 func _focus_inventory_item_for_dictionary(item_dict : Dictionary, player_index : int) -> Control:
 	var gear_container : PlayerGearContainer = _get_gear_container(player_index)
+	var item_id : String = str(item_dict.get("ID", ""))
+	var occurrence : int = int(item_dict.get("OCC", 0))
 
-	var focus_type = item_dict["TYPE"]
-	if focus_type == "WEAPON":
-		var weapon_index = item_dict["INDEX"]
-		if weapon_index < gear_container.weapons_container._elements.get_children().size():
-			return gear_container.weapons_container._elements.get_children()[weapon_index]
-	elif focus_type == "ITEM":
-		# Bounds-checked like the WEAPON branch above: the two sides' item lists can differ in
-		# length (stacking, and an id this side cannot resolve), and an out-of-range index here
-		# is an unhandled array access, not a recoverable focus miss.
-		var item_index = item_dict["INDEX"]
-		if item_index < gear_container.items_container._elements.get_children().size():
-			return gear_container.items_container._elements.get_children()[item_index]
-	elif focus_type == "GO":
-		return _get_go_button(player_index)
-	elif focus_type == "REROLL":
-		return _get_reroll_button(player_index)
-	elif focus_type == "SHOP_ITEM":
-		var shop_item : ShopItem = _shop_item_for_string(item_dict["ID"], player_index)
-		if shop_item:
-			return shop_item._button
-	else:
-		print("ERR - Focusing inventgory element of unknown type ", item_dict)
-
-	print("ERR - failed to found focus for dict ", item_dict, " ", player_index)
+	match item_dict.get("TYPE", ""):
+		"WEAPON":
+			return _bt_find_inventory_element(gear_container.weapons_container._elements.get_children(), item_id, occurrence)
+		"ITEM":
+			return _bt_find_inventory_element(gear_container.items_container._elements.get_children(), item_id, occurrence)
+		"GO":
+			return _get_go_button(player_index)
+		"REROLL":
+			return _get_reroll_button(player_index)
+		"SHOP_ITEM":
+			var shop_item := _bt_shop_item_by_id(item_id, occurrence, player_index)
+			if shop_item != null:
+				return shop_item._button
 	return null
 
 
@@ -814,6 +933,8 @@ func _bt_rebuild_full(catalogue_item, item_dict : Dictionary):
 func _bt_apply_curse(item_data, item_dict : Dictionary):
 	if not item_dict.has("CURSED") or not item_dict["CURSED"]:
 		return item_data
+	if not ProgressData.is_dlc_available("abyssal_terrors"):
+		return item_data
 	var dlc = ItemService.get_dlc_data_by_id("abyssal_terrors")
 	if dlc == null:
 		return item_data
@@ -842,7 +963,7 @@ func _dictionary_for_weapon(weapon_data : WeaponData) -> Dictionary:
 		"ID" : weapon_data.my_id
 	}
 
-	var dlc = ItemService.get_dlc_data_by_id("abyssal_terrors")
+	var dlc = ProgressData.is_dlc_available("abyssal_terrors")
 	if dlc:
 		if weapon_data.is_cursed:
 			weapon_dict["CURSED"] = true
@@ -862,7 +983,7 @@ func _weapon_for_dictionary(weapon_dict : Dictionary) -> WeaponData:
 
 	if result != null and weapon_dict.has("FULL"):
 		return _bt_rebuild_full(result, weapon_dict)
-	var dlc = ItemService.get_dlc_data_by_id("abyssal_terrors")
+	var dlc = ProgressData.is_dlc_available("abyssal_terrors")
 	if dlc and result:
 		if weapon_dict.has("CURSED") and weapon_dict["CURSED"]:
 			result.is_cursed = true
@@ -884,23 +1005,17 @@ func _weapon_for_string(weapon_string : String, player_index : int) -> WeaponDat
 
 
 func _string_for_shop_item(shop_item : ShopItem) -> String:
-	return shop_item.item_data.my_id
+	var occurrence := _bt_shop_item_occurrence(shop_item)
+	if occurrence == 0:
+		return shop_item.item_data.my_id
+	return "%s%s%d" % [shop_item.item_data.my_id, SHOP_ITEM_OCC_SEPARATOR, occurrence]
 
 
 # is_meca (1.2, when the sender knows it): a shop can offer the same item plain and meca'd;
-# prefer the matching one, fall back to any with the id.
+# prefer the matching one, fall back to the item at that occurrence.
 func _shop_item_for_string(shop_item_string : String, player_index : int, is_meca = null) -> ShopItem:
-	var fallback = null
-	for item in _get_shop_items_container(player_index).get_children():
-		if not item is ShopItem:
-			continue
-		if item.item_data.my_id == shop_item_string:
-			if is_meca == null or item.item_data.is_meca == is_meca:
-				return item
-			if fallback == null:
-				fallback = item
-
-	return fallback
+	var parts := _bt_split_shop_item_string(shop_item_string)
+	return _bt_shop_item_by_id(parts[0], parts[1], player_index, is_meca)
 
 
 func fill_shop_items(player_locked_items: Array, player_index: int, just_entered_shop: bool = false) -> void:
@@ -911,60 +1026,62 @@ func fill_shop_items(player_locked_items: Array, player_index: int, just_entered
 		.fill_shop_items(player_locked_items, player_index, just_entered_shop)
 
 
+# An empty dictionary means the player focuses nothing the other side tracks.
 func _focus_dictionary_for_player(player_index : int) -> Dictionary:
-	var focused_control : Control = Utils.get_focus_emulator(player_index).focused_control
-	for shop_item in _get_shop_items_container(player_index).get_children():
-		if not shop_item is ShopItem:
-			continue
-		if shop_item._button == focused_control:
-			return {
-				"TYPE" : "SHOP_ITEM",
-				"ID" : _string_for_shop_item(shop_item)
-			}
-
-	var gear_container : PlayerGearContainer = _get_gear_container(player_index)
-	var weapons : Array = gear_container.weapons_container._elements.get_children()
-	for weapon_index in weapons.size():
-		if focused_control == weapons[weapon_index]:
-			return {
-				"TYPE" : "WEAPON",
-				"INDEX" : weapon_index
-			}
-
-	var items : Array = gear_container.items_container._elements.get_children()
-	for item_index in items.size():
-		if focused_control == items[item_index]:
-			return {
-				"TYPE" : "ITEM",
-				"INDEX" : item_index
-			}
-
-	if focused_control == _get_go_button(player_index):
-		return {
-			"TYPE" : "GO",
-		}
-
-	if focused_control == _get_reroll_button(player_index):
-		return {
-			"TYPE" : "REROLL",
-		}
-
-	return {}
+	return _bt_focus_dict_for_control(Utils.get_focus_emulator(player_index).focused_control, player_index)
 
 
-func _set_client_focus_for_player(focus_dict : Dictionary, player_index : int) -> void:
-	if not focus_dict.has("TYPE"):
-		print("ERR - unkown client focus ", player_index, " ", focus_dict)
+# Applies a focus dictionary to a player's emulator. An empty dictionary clears the highlight. A
+# control this side cannot find yet is retried once next frame (containers are rebuilt in the
+# same frame the dictionary arrives); a second miss asks the host for a fresh shop state.
+func _set_client_focus_for_player(focus_dict : Dictionary, player_index : int, retry : bool = true) -> void:
+	if focus_dict.empty():
+		_bt_clear_focus(player_index)
 		return
 
 	var focus_control = _focus_inventory_item_for_dictionary(focus_dict, player_index)
 	if focus_control != null and is_instance_valid(focus_control):
-		var focus_type : String = focus_dict["TYPE"]
-		if focus_type in ["SHOP_ITEM", "ITEM", "WEAPON"]:
-			is_self_call = true
-		Utils.get_focus_emulator(player_index).focused_control = focus_control
+		_bt_move_focus(focus_control, player_index)
+	elif retry:
+		call_deferred("_set_client_focus_for_player", focus_dict, player_index, false)
 	else:
-		print("ERR - Invalid focus dict", focus_dict, " ", player_index)
+		_bt_report_focus_miss(focus_dict, player_index)
+
+
+# The flag is raised only around the assignment: the focus signal fires inside it, and a
+# control that is already focused fires nothing, so it must never outlive the call.
+func _bt_move_focus(control : Control, player_index : int) -> void:
+	var emulator = Utils.get_focus_emulator(player_index)
+	is_self_call = true
+	if player_index == steam_connection.get_my_index():
+		emulator.focused_control = control
+	else:
+		emulator.bt_set_remote_focus(control)
+	is_self_call = false
+
+
+func _bt_clear_focus(player_index : int) -> void:
+	var emulator = Utils.get_focus_emulator(player_index)
+	if emulator.focused_control == null:
+		return
+	is_self_call = true
+	emulator.focused_control = null
+	is_self_call = false
+
+
+func _bt_report_focus_miss(focus_dict : Dictionary, player_index : int) -> void:
+	var now := OS.get_ticks_msec()
+	if now - _bt_last_miss_log_ms >= RESYNC_INTERVAL_MS:
+		_bt_last_miss_log_ms = now
+		print("BTSHOP focus-miss p", player_index, " ", focus_dict)
+
+	if steam_connection.is_host():
+		# The named control is missing on the host, so the sender's view has diverged.
+		if not waiting_to_start_shop:
+			_bt_serve_resync(player_index)
+	elif now - _bt_last_resync_request_ms >= RESYNC_INTERVAL_MS:
+		_bt_last_resync_request_ms = now
+		steam_connection.send_message(SteamConnectionScript.MessageType.MESSAGE_TYPE_SHOP_RESYNC_REQUEST, {}, 0)
 
 
 # Process time check for focusing reroll or go buttons which don't have

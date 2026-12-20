@@ -1,0 +1,16 @@
+name: brotato-relay
+
+services:
+  relay:
+    build:
+      context: ..
+      dockerfile: relay/Dockerfile
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      - RELAY_PORT=27700
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"

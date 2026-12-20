@@ -1,20 +1,33 @@
 extends Node
-# Brotatogether automated-test harness. Startup args drive lobby host/join (and,
-# with --bt-autoplay, the whole selection flow into a wave) so two machines can run
-# connection/gameplay tests without a human operating the UI. Godot 3 exposes user
-# args after "--", read via OS.get_cmdline_args().
+# Brotatogether automated-test harness. Startup args drive room host/join (and, with
+# --bt-autoplay, the whole selection flow into a wave) so several instances can run
+# connection/gameplay tests without a human operating the UI.
 #
-#   --bt-host              create a public game lobby and wait for a client
-#   --bt-join              refresh the worldwide lobby list, join the first game lobby
-#   --bt-join=<host_name>  join only the lobby whose lobby_name matches <host_name>
-#   --bt-autoplay          after connecting, auto-select character/weapon and (host)
-#                          advance each stage and pick difficulty, starting a wave
+# Passing flags: append them to the Brotato command line, e.g.
+#   Brotato.x86_64 --bt-relay=127.0.0.1:27700 --bt-room=BTTEST --bt-name=P1 --bt-host --bt-autoplay
+# Godot 3 hands every argument it does not use itself to OS.get_cmdline_args(), in order. A
+# leading "--" separator is accepted but not required (checked with the Godot 3.6.2 binary).
+# Flags are matched exactly as written: value flags carry their value after "=" with no
+# space (--bt-room=BTTEST), the others are bare (--bt-host). Any --bt-* flag arms the
+# harness; with none it stays inert. The harness acts once the TitleScreen is up.
 #
-# Local player index is 0 on the host, 1 on the client (lobby order, matching the
-# device placement seen in the connection test). The host's _on_selections_completed
-# advances character->weapon->difficulty; the host's difficulty_pressed starts the run.
+#   --bt-relay=<host:port>  relay server (default: the saved multiplayer-menu settings,
+#                           93.127.163.226:27700 on a fresh install)
+#   --bt-room=<CODE>        room code (default BTTEST)
+#   --bt-name=<name>        player name shown in the lobby (default bt-<process id>)
+#   --bt-host               create the room and enter character selection
+#   --bt-join               join the room; a join that finds no such room (or no relay/host
+#                           answer) yet is retried every 2 s for up to 60 s
+#   --bt-autoplay           after connecting, auto-select character/weapon and (host)
+#                           advance each stage and pick difficulty, starting a wave
+#   --bt-wait-peers=<n>     (host, with --bt-autoplay) do not advance until the room holds
+#                           n members; use 3 for a three-player run
+#   --bt-char=<my_id>, --bt-bots, --bt-solo, --bt-mortal, ... : see the var blocks below
+#
+# Local player index is 0 on the host, then the order of arrival (the host's roster). The
+# host's _on_selections_completed advances character->weapon->difficulty; pressing a
+# difficulty element on the host starts the run for everyone.
 
-const MP_MENU_SCENE = "res://mods-unpacked/Pasha-Brotatogether/ui/multiplayer_menu.tscn"
 const STABILIZE_FRAMES = 120   # ~2s at 60fps: let a screen's focus/lobby sync settle
 
 var _mode := ""
@@ -43,7 +56,10 @@ var _rc_kick_slot := -1     # --bt-kick=<slot>:<secs>: host kicks that slot <sec
 var _rc_kick_delay := 0.0
 var _rc_kick_since := -1.0
 var _rc_kick_done := false
-var _join_name := ""
+var _relay_server := ""     # --bt-relay=<host:port>; "" = the saved multiplayer-menu settings
+var _relay_port := 0
+var _room := "BTTEST"       # --bt-room=<CODE>
+var _player_name := "bt-%d" % OS.get_process_id()   # --bt-name=<name>
 # --bt-solo: take the multiplayer menu's "solo test" path without a click (a fake lobby of
 # one, is_solo_test on). in_multiplayer_game is true and the co-op shop runs, so every
 # HOST-side path can be exercised on one machine with no second player.
@@ -88,15 +104,6 @@ const HB_INTERVAL_MS = 5000
 var _hb_last_ms := 0
 var _last_scene_name := ""
 var _chooser_idle_frames := 0
-# --bt-chat-test state: prove the global chat lobby joins + messages round-trip (self-echo and,
-# across two machines, cross-client). _chat_tag labels this instance's pings (--bt-chat-tag=X).
-var _chat_connected := false
-var _chat_wait_frames := 0
-var _chat_sends := 0
-var _chat_last_send_frame := -600
-var _chat_tag := "A"
-var _friends_only := false   # --bt-friends-only: host creates a friends-only game lobby
-var _force_stranger := false # --bt-force-stranger: host treats every joiner as a non-friend (refusal test)
 # --bt-hitch=<ms>:<period_s>  (client side, paired with --bt-latprof): every <period_s>
 # seconds during a wave, block the main thread for <ms> to simulate the known scene-load
 # stalls. Queued MAIN_STATE snapshots then drain in one read pass on recovery, which BTLAT
@@ -147,9 +154,6 @@ func _ready() -> void:
 			_mode = "host"
 		elif a == "--bt-join":
 			_mode = "join"
-		elif a.begins_with("--bt-join="):
-			_mode = "join"
-			_join_name = a.substr(10)
 		elif a == "--bt-solo":
 			_mode = "solo"
 			_solo = true
@@ -169,14 +173,14 @@ func _ready() -> void:
 			_combine_spec = a.substr(len("--bt-combine="))
 		elif a == "--bt-autoplay":
 			_autoplay = true
-		elif a == "--bt-chat-test":
-			_mode = "chat"
-		elif a.begins_with("--bt-chat-tag="):
-			_chat_tag = a.substr(14)
-		elif a == "--bt-friends-only":
-			_friends_only = true
-		elif a == "--bt-force-stranger":
-			_force_stranger = true
+		elif a.begins_with("--bt-relay="):
+			var addr = a.substr(len("--bt-relay=")).rsplit(":", true, 1)
+			_relay_server = addr[0]
+			_relay_port = int(addr[1]) if addr.size() > 1 else 27700
+		elif a.begins_with("--bt-room="):
+			_room = a.substr(len("--bt-room=")).to_upper()
+		elif a.begins_with("--bt-name="):
+			_player_name = a.substr(len("--bt-name="))
 		elif a == "--bt-key-test":
 			_key_test = true
 		elif a == "--bt-mouse-test":
@@ -260,7 +264,7 @@ func _ready() -> void:
 		print("BTHARNESS autoplay: DebugService.invulnerable = true (soak survivability)")
 	if not _armed:
 		return   # no --bt-* flag: stay silent and idle (release builds ship this file)
-	print("BTHARNESS armed mode=%s join_name=%s autoplay=%s local_idx=%d" % [_mode, _join_name, str(_autoplay), _local_idx])
+	print("BTHARNESS armed mode=%s room=%s name=%s autoplay=%s local_idx=%d" % [_mode, _room, _player_name, str(_autoplay), _local_idx])
 	# Keep ticking while the tree is paused so the heartbeat can report a pause/freeze.
 	pause_mode = Node.PAUSE_MODE_PROCESS
 
@@ -283,7 +287,7 @@ func _process(_delta: float) -> void:
 		_icon_test_tick()
 	if _combine_spec != "":
 		_combine_tick()
-	if sc == null or not Steam.loggedOn():
+	if sc == null:
 		return
 	if not _traced:
 		_traced = true
@@ -293,9 +297,6 @@ func _process(_delta: float) -> void:
 		if scene != null and scene.name == "TitleScreen":
 			_acted = true
 			call_deferred("_drive", sc)
-		return
-	if _mode == "chat":
-		_chat_tick(sc)
 		return
 	if _autoplay:
 		_autoplay_tick(sc)
@@ -500,19 +501,24 @@ func _hitch_tick() -> void:
 		OS.delay_msec(_hitch_ms)
 
 
+# --bt-join keeps trying for this long: the host may not have opened its room yet.
+const JOIN_RETRY_MS := 60000
+# One attempt that neither seats us nor fails is abandoned after this long.
+const JOIN_ATTEMPT_MS := 20000
+const JOIN_RETRY_PAUSE_S := 2.0
+# Failures that mean "not yet": the room does not exist yet, or the relay/host did not answer.
+const JOIN_RETRYABLE := ["no_such_room", "unreachable", "host_silent"]
+
+
 func _drive(sc) -> void:
+	var opts = get_node_or_null("/root/BrotogetherOptions")
+	if opts == null:
+		print("BTHARNESS no BrotogetherOptions, aborting")
+		return
 	# Solo test goes straight to character selection -- the body of the multiplayer menu's
-	# own _on_solo_test_button_pressed, which needs nothing from that scene. Keeping the
-	# menu out of it avoids waiting on the global chat lobby for a run with no peers.
+	# own _on_solo_test_button_pressed, which needs nothing from that scene.
 	if _mode == "solo":
-		var opts = get_node_or_null("/root/BrotogetherOptions")
-		if opts == null:
-			print("BTHARNESS solo: no BrotogetherOptions, aborting")
-			return
-		sc.game_lobby_id = 1
-		sc.game_lobby_owner_id = sc.steam_id
-		sc.lobby_members = [sc.steam_id]
-		sc.lobby_member_names = [Steam.getFriendPersonaName(sc.steam_id)]
+		sc.begin_solo_test(_player_name)
 		if _fake_peer:
 			# A second seat nobody is sitting in. Its slot is flagged as left so the shop
 			# does not block forever waiting for it to report arriving, but player_count is
@@ -520,79 +526,52 @@ func _drive(sc) -> void:
 			# two-player shape. The id is bogus; sends to it just fail and get logged.
 			sc.lobby_members.push_back(FAKE_PEER_ID)
 			sc.lobby_member_names.push_back("FakePeer")
-			if not sc.left_players.has(1):
-				sc.left_players.push_back(1)
+			sc.left_players[1] = true
 			_bt_trace("BTCOMBINE fake peer seated in slot 1 (flagged left so nothing waits on it)")
-		opts.is_solo_test = true
-		opts.joining_multiplayer_lobby = true
 		print("BTHARNESS solo test: fake lobby of one, entering character selection")
 		var _se = get_tree().change_scene(MenuData.character_selection_scene)
 		return
 
-	print("BTHARNESS entering multiplayer menu")
-	var _e = get_tree().change_scene(MP_MENU_SCENE)
-	yield(get_tree().create_timer(1.0), "timeout")
-	if _mode == "chat":
-		# Chat test: sit on the multiplayer menu and let SteamConnection's own 3s timer
-		# find/create/join the global chat lobby. _chat_tick drives send + receive logging.
-		print("BTHARNESS chat-test: parked on multiplayer menu, waiting for global_chat_lobby_id")
-		return
+	var server : String = _relay_server if _relay_server != "" else opts.relay_server
+	var port : int = _relay_port if _relay_port > 0 else opts.relay_port
 	if _mode == "host":
-		print("BTHARNESS create_new_game_lobby (friends_only=%s)" % str(_friends_only))
-		sc.debug_force_stranger = _force_stranger
-		sc.create_new_game_lobby(_friends_only)
-	else:
-		if not sc.is_connected("game_lobby_found", self, "_on_lobby_found"):
-			var _c = sc.connect("game_lobby_found", self, "_on_lobby_found")
-		# Retry the one-shot search until we actually join -- the host lobby may not be
-		# OPEN yet at our first search, or a single search may miss the window.
-		var tries = 0
-		while not _joined and tries < 200:
-			print("BTHARNESS request_lobby_search (try %d)" % tries)
-			sc.request_lobby_search()
-			tries += 1
-			yield(get_tree().create_timer(3.0), "timeout")
-
-
-# --bt-chat-test: once SteamConnection has found/created the global chat lobby, send one
-# message and log every global_chat_received. Steam echoes lobby chat back to the sender, so
-# a solo run that RECEIVES its own ping proves create/join + send + receive + signal end to end.
-func _chat_tick(sc) -> void:
-	if not _chat_connected:
-		if not sc.is_connected("global_chat_received", self, "_on_chat_received"):
-			var _c = sc.connect("global_chat_received", self, "_on_chat_received")
-		_chat_connected = true
-		print("BTHARNESS chat-test: connected to global_chat_received")
-	_chat_wait_frames += 1
-	var lid = sc.global_chat_lobby_id
-	if lid == null or int(lid) <= 0:
-		if _chat_wait_frames % 180 == 0:
-			print("BTHARNESS chat-test: waiting for global chat lobby (frames=%d id=%s creating=%s querying=%s)" % [_chat_wait_frames, str(lid), str(sc.is_creating_global_chat_lobby), str(sc.is_querying_global_chat)])
+		print("BTHARNESS host_room %s:%d room=%s name=%s" % [server, port, _room, _player_name])
+		var host_err : int = sc.host_room(server, port, _room, _player_name)
+		if host_err != OK:
+			print("BTHARNESS host_room failed: error %d" % host_err)
 		return
-	# In a lobby. Send a tagged ping every ~10s (up to 8) so whichever moment the other client
-	# converges onto this lobby, it will catch a later ping -- robust to join-order timing.
-	if _chat_sends < 8 and (_chat_wait_frames - _chat_last_send_frame) >= 600:
-		_chat_last_send_frame = _chat_wait_frames
-		_chat_sends += 1
-		var msg = "BTCHAT %s #%d %s" % [_chat_tag, _chat_sends, _wall_clock()]
-		sc.send_global_chat_message(msg)
-		print("BTHARNESS chat-test: lobby=%s SENT '%s'" % [str(lid), msg])
+
+	var deadline := OS.get_ticks_msec() + JOIN_RETRY_MS
+	var attempt := 0
+	while not _joined and OS.get_ticks_msec() < deadline:
+		attempt += 1
+		print("BTHARNESS join_room %s:%d room=%s name=%s (try %d)" % [server, port, _room, _player_name, attempt])
+		var join_err : int = sc.join_room(server, port, _room, _player_name)
+		if join_err == OK:
+			var attempt_end := OS.get_ticks_msec() + JOIN_ATTEMPT_MS
+			while OS.get_ticks_msec() < attempt_end and sc.last_reject_reason == "" and not _is_seated(sc):
+				yield(get_tree().create_timer(0.25), "timeout")
+			if _is_seated(sc):
+				_joined = true
+				print("BTHARNESS joined room %s as member %d" % [_room, sc.steam_id])
+				return
+			if sc.last_reject_reason == "":
+				sc.leave_game_lobby()
+		else:
+			print("BTHARNESS join_room failed: error %d" % join_err)
+		var reason : String = sc.last_reject_reason
+		if reason != "" and not (reason in JOIN_RETRYABLE):
+			print("BTHARNESS join refused (%s), giving up" % reason)
+			return
+		print("BTHARNESS join not possible yet (%s), retrying in %ds" % [reason, int(JOIN_RETRY_PAUSE_S)])
+		yield(get_tree().create_timer(JOIN_RETRY_PAUSE_S), "timeout")
+	if not _joined:
+		print("BTHARNESS join gave up after %d s" % int(JOIN_RETRY_MS / 1000))
 
 
-func _on_chat_received(user, message) -> void:
-	print("BTHARNESS chat-test: RECEIVED from '%s': '%s'" % [str(user), str(message)])
-
-
-func _on_lobby_found(lobby_id, lobby_name) -> void:
-	if _joined:
-		return
-	print("BTHARNESS lobby_found id=%s name=%s" % [str(lobby_id), str(lobby_name)])
-	if _join_name != "" and _join_name.to_lower() != str(lobby_name).to_lower():
-		return
-	_joined = true
-	print("BTHARNESS joining id=%s name=%s compat=%s" % [str(lobby_id), str(lobby_name),
-		$"/root/SteamConnection".compat_mismatch_reason(lobby_id).replace("\n", " | ")])
-	Steam.joinLobby(lobby_id)
+# True once the host's roster has seated this client.
+func _is_seated(sc) -> bool:
+	return sc.game_lobby_id > 0 and sc.lobby_members.has(sc.steam_id)
 
 
 # --- Autoplay: drive each selection screen once, after it has stabilized ---------
@@ -603,9 +582,11 @@ func _autoplay_tick(sc) -> void:
 	if _wait_peers > 0 and scene.name == "CharacterSelection" and sc.is_host() and ("lobby_members" in sc) and sc.lobby_members.size() < _wait_peers:
 		_ap_frames = 0
 		return
+	_refresh_local_idx(sc)
 	if _bots and CoopService.get("is_bot_by_index") != null and _local_idx < CoopService.is_bot_by_index.size():
 		# Idempotent re-assert: mode switches call clear_coop_players() which wipes the flags.
-		CoopService.is_bot_by_index[_local_idx] = true
+		# Selection screens are the harness's (--bt-char): a bot there picks its own element.
+		CoopService.is_bot_by_index[_local_idx] = not scene.name.ends_with("Selection")
 		if _pd_test and not sc.is_host() and CoopService.get("autoshop_by_index") != null and _local_idx < CoopService.autoshop_by_index.size():
 			CoopService.autoshop_by_index[_local_idx] = false   # the PD test owns this slot's shop
 	# Post-wave chooser lives INSIDE Main (no scene change), so it needs a per-frame poll
@@ -715,18 +696,25 @@ func _ap_select(sc, scene, kind) -> void:
 			var cc = RunData.players_data[_local_idx].current_character
 			print("BTHARNESS autoplay character committed: %s" % (cc.my_id if cc != null else "<null>"))
 	if sc.is_host():
-		# Do NOT advance until the client is present -- advancing calls
-		# send_character_selection_completed, which sets lobby_status=CLOSED and hides
-		# the lobby from the client's OPEN-only search before it can join.
+		# Do NOT advance until every expected peer is present -- advancing completes
+		# character selection, which closes the lobby to anyone who has not joined yet.
 		# Solo test has no client to wait for and never will -- waiting out the full 240s
 		# just to advance anyway wastes four minutes per run.
 		var waited = 0
-		while not _solo and RunData.get_player_count() < 2 and waited < 240:
+		while not _solo and RunData.get_player_count() < int(max(2, _wait_peers)) and waited < 240:
 			if waited % 5 == 0:
 				print("BTHARNESS host waiting for client (player_count=%d)" % RunData.get_player_count())
 			yield(get_tree().create_timer(1.0), "timeout")
 			waited += 1
-		yield(get_tree().create_timer(2.5), "timeout")   # let the client finish selecting
+		# Let every player confirm: the screen advances by itself once all slots are
+		# confirmed. Forcing completion earlier would resolve a slow peer's pick as RANDOM.
+		var sel_sync = get_node_or_null("/root/SelectionSync")
+		waited = 0
+		while sel_sync != null and waited < 120 and is_instance_valid(scene) and scene == get_tree().current_scene \
+				and not _all_slots_confirmed(sel_sync, kind):
+			yield(get_tree().create_timer(0.5), "timeout")
+			waited += 1
+		yield(get_tree().create_timer(2.5), "timeout")
 		if is_instance_valid(scene) and scene == get_tree().current_scene and scene.has_method("_on_selections_completed"):
 			print("BTHARNESS autoplay %s: host _on_selections_completed (player_count=%d)" % [kind, RunData.get_player_count()])
 			scene._on_selections_completed()
@@ -734,12 +722,20 @@ func _ap_select(sc, scene, kind) -> void:
 			print("BTHARNESS autoplay %s: host skip advance (%s scene changed/freed) -- instance re-drive handles it" % [kind, sname])
 
 
+func _all_slots_confirmed(sel_sync, kind: String) -> bool:
+	if sel_sync.screen != kind or sel_sync.slots.size() < RunData.get_player_count():
+		return false
+	for slot in sel_sync.slots:
+		if not slot.get("CONFIRMED", false):
+			return false
+	return true
+
+
 func _ap_difficulty(sc, scene) -> void:
 	# Only the host drives difficulty. Pressing a difficulty ELEMENT runs the vanilla
 	# _on_element_pressed (which change_scene()s the host into the game) AND, via the
-	# ext override, steam_connection.difficulty_pressed() (which syncs the client, whose
-	# _difficulty_selected then change_scene()s it too). Calling difficulty_pressed()
-	# directly only sends the sync packet and never starts the host's run.
+	# ext override, broadcasts DIFFICULTY_CHOSEN (which syncs the client, whose scene then
+	# change_scene()s too). Sending that message alone never starts the host's run.
 	print("BTHARNESS autoplay difficulty: is_host=%s" % str(sc.is_host()))
 	if not sc.is_host():
 		return
@@ -927,27 +923,40 @@ func _ap_postwave_tick(sc, scene) -> void:
 			print("BTHARNESS postwave: idle -- items_visible=%s upgrades_visible=%s old_upgrades=%d checkmark=%s (player %d, wave %d, is_host=%s)" % [str(pc._items_container.visible), str(pc._upgrades_container.visible), pc._old_upgrades.size(), str(pc._checkmark_group.visible), _local_idx, RunData.current_wave, str(sc.is_host())])
 
 
-# --- Diagnostics: trace stage-completion signals on both sides. These fire on RECEIPT
-# (the _receive_* handlers emit them), so a missing line pinpoints where a stage stalls:
-# packet-not-received (no line) vs handler-no-op (line but no scene change). ------------
+# --- Diagnostics: trace stage-completion on both sides. SelectionSync.selection_completed fires
+# on the host when it completes a screen and on clients on RECEIPT of SELECTION_COMPLETE;
+# net_message carries DIFFICULTY_CHOSEN. A missing line pinpoints where a stage stalls:
+# packet-not-received (no line) vs handler-no-op (line but no scene change). --------------
 func _connect_traces(sc) -> void:
-	var pairs = [["character_selection_complete", "_trace_csc"], ["weapon_selection_completed", "_trace_wsc"], ["difficulty_selected", "_trace_ds"]]
-	for pair in pairs:
-		if sc.has_signal(pair[0]) and not sc.is_connected(pair[0], self, pair[1]):
-			var _e = sc.connect(pair[0], self, pair[1])
+	var sync = get_node_or_null("/root/SelectionSync")
+	if sync != null and not sync.is_connected("selection_completed", self, "_trace_selection"):
+		var _e = sync.connect("selection_completed", self, "_trace_selection")
+	if not sc.is_connected("net_message", self, "_trace_net"):
+		var _e2 = sc.connect("net_message", self, "_trace_net")
+	if not sc.is_connected("lobby_players_updated", self, "_refresh_local_idx"):
+		var _e3 = sc.connect("lobby_players_updated", self, "_refresh_local_idx", [sc])
+	_refresh_local_idx(sc)
 	print("BTHARNESS traces connected (local_idx=%d)" % _local_idx)
 
 
-func _trace_csc(_a = null, _b = null) -> void:
-	print("BTHARNESS signal character_selection_complete (local_idx=%d)" % _local_idx)
+# A joiner's seat is whatever the host's roster gives it (P3 is index 2, not 1).
+func _refresh_local_idx(sc) -> void:
+	var idx: int = sc.get_my_index()
+	if idx >= 0 and idx != _local_idx:
+		var bots = CoopService.get("is_bot_by_index")
+		if _bots and bots != null and _local_idx < bots.size():
+			bots[_local_idx] = false   # that seat belongs to another machine
+		_local_idx = idx
+		print("BTHARNESS local_idx=%d (roster)" % _local_idx)
 
 
-func _trace_wsc(_a = null) -> void:
-	print("BTHARNESS signal weapon_selection_completed (local_idx=%d)" % _local_idx)
+func _trace_selection(screen, _payload) -> void:
+	print("BTHARNESS signal selection_completed screen=%s (local_idx=%d)" % [str(screen), _local_idx])
 
 
-func _trace_ds(_a = null) -> void:
-	print("BTHARNESS signal difficulty_selected (local_idx=%d)" % _local_idx)
+func _trace_net(message_type, data, _sender_index = -1) -> void:
+	if message_type == $"/root/SteamConnection".MessageType.MESSAGE_TYPE_DIFFICULTY_CHOSEN:
+		print("BTHARNESS signal difficulty_chosen value=%s (local_idx=%d)" % [str(data.get("VALUE", "")), _local_idx])
 
 
 func _wall_clock() -> String:
@@ -987,8 +996,8 @@ func _hb_tick() -> void:
 	var sc = get_node_or_null("/root/SteamConnection")
 	if sc != null and ("game_lobby_id" in sc):
 		lobby = sc.game_lobby_id
-	if sc != null and ("last_packet_bytes" in sc) and ("unreliable_fallbacks" in sc):
-		net = "%d/%d/s%d" % [sc.last_packet_bytes, sc.unreliable_fallbacks, sc.superseded_snapshots]
+	if sc != null and ("last_packet_bytes" in sc) and ("oversize_unreliable" in sc):
+		net = "%d/%d/s%d" % [sc.last_packet_bytes, sc.oversize_unreliable, sc.superseded_snapshots]
 	# seq = host snapshots sent / client snapshots applied (per Main instance). On the client
 	# an applied count that stops climbing mid-wave means snapshots are not arriving.
 	var seq = "n/a"

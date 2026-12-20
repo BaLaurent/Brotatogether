@@ -1,6 +1,15 @@
 extends "res://singletons/coop_service.gd"
 
 
+# Brotatogether lobbies seat players themselves (character_selection.gd _add_player). A key held
+# on the selection screen would otherwise add a phantom local player next to them.
+func _can_add_new_device() -> bool:
+	var options = get_node_or_null("/root/BrotogetherOptions")
+	if options != null and (options.joining_multiplayer_lobby or options.in_multiplayer_game):
+		return false
+	return ._can_add_new_device()
+
+
 func is_player_using_gamepad(player_index) -> bool:
 	if get_remapped_player_device(player_index) >= 50:
 		return false

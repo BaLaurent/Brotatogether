@@ -6,6 +6,7 @@ var ClientShootingAttackBehavior = load("res://mods-unpacked/Pasha-Brotatogether
 var ClientTargetBehavior = load("res://mods-unpacked/Pasha-Brotatogether/client/client_target_behavior.gd")
 var explosion_scene = load("res://projectiles/explosion.tscn")
 var DataNode = load("res://mods-unpacked/Pasha-Brotatogether/data_node.gd")
+var ClientInterp = load("res://mods-unpacked/Pasha-Brotatogether/net/client_interp.gd")
 
 var steam_connection
 var brotatogether_options
@@ -18,7 +19,7 @@ var player_in_scene = [true, false, false, false]
 var waiting_to_start_round = false
 
 const RUN_END_LEAVE_DELAY : float = 3.0   # host: seconds between RUN_ENDED and leaving the lobby
-const SEND_RATE : float = 1.0 / 60.0   # was 1/30; payload is ~1KB so 2x is trivial and halves snapshot staleness
+const SEND_RATE : float = 1.0 / 30.0   # snapshots (host) and position reports (clients) per second; replicas interpolate, see net/client_interp.gd
 var send_timer = SEND_RATE
 var my_player_index
 # hb counters (client): host-HP drops seen for the local slot / unit flashes applied to players.
@@ -56,12 +57,30 @@ const ENEMY_CHUNK_ROWS = 40
 var _main_rows : int = 0        # client: rows in the newest MAIN_STATE (bosses, + enemies when not split)
 var _chunk_rows : int = 0       # client: rows across the newest copy of each chunk (0 when not split)
 var _chunk_seen := {}           # client: chunk index -> [SEQ, rows] of its newest applied copy
-const STATICS_FRESH_TICKS = 12  # ~200ms at 60Hz: how long a new id's statics ride the snapshot
+const STATICS_FRESH_TICKS = 12  # ~400ms at 30Hz: how long a new id's statics ride the snapshot
 var _statics_fresh := {}        # host: id -> [[filename, stats_path], ticks_left] for snapshot-carried statics
 var _deaths_reported := {}      # host: every id ever batched into BATCHED_ENEMY_DEATHS this wave
 var _batched_player_deaths := []   # host: player indexes that died since the last events send
 var _run_ended_by_host := false    # client: host_run_ended received (drives _on_EndWaveTimer_timeout)
 var _btdead_tick : int = 0      # host: 1/s cadence for the BTDEAD audit print
+
+# Replica smoothing (net/client_interp.gd). _interp holds the host's snapshot positions keyed
+# by network id (players: -1 - player index) and stamped with the host's clock (the "T" field
+# on MAIN_STATE, ENEMY_ROWS and SIDE_STATE). _peer_interp (host only) holds the positions the
+# clients report for their own players, stamped on arrival. Only replicas are ever moved by it:
+# the host's own simulated entities never are.
+const PEER_INTERP_DELAY_MS := 70
+const INTERP_PRUNE_AGE_MS := 2000
+var _interp
+var _peer_interp
+var _interpolating := false     # client: replicas follow _interp instead of snapping to rows
+var _snap_t : int = 0           # client: host timestamp of the packet being applied
+var _state_t_out : int = 0      # host: timestamp stamped on the snapshot being sent
+var _interp_prune_tick : int = 0
+var _bt_snaps : int = 0         # client: snapshots applied since the last BTSYNC line
+var _bt_stale : int = 0         # client: snapshot/chunk/side packets dropped as older than applied
+var _bt_underruns : int = 0     # client: frames where an interpolated replica ran past its newest sample
+var _bt_sync_start_ms : int = 0
 
 
 # True while a death event for this id is fresh (< DEAD_ID_BLOCK_FRAMES). Expired entries
@@ -223,6 +242,13 @@ func _ready():
 		randomize()
 
 	if in_multiplayer_game:
+		# Before any connect/drain below: replayed events and snapshots reach the interpolators.
+		_interpolating = not steam_connection.is_host()
+		_interp = ClientInterp.new()
+		_peer_interp = ClientInterp.new()
+		_peer_interp.use_local_clock(PEER_INTERP_DELAY_MS)
+		_bt_sync_start_ms = OS.get_ticks_msec()
+
 		steam_connection.connect("client_status_received", self, "_client_status_received")
 		steam_connection.connect("host_starts_round", self, "_host_starts_round")
 		steam_connection.connect("state_update", self, "_state_update")
@@ -248,6 +274,11 @@ func _ready():
 		steam_connection.connect("host_entered_shop", self, "_host_entered_shop")
 
 		my_player_index = steam_connection.get_my_index()
+
+		var alive_flags := []
+		for p in _players:
+			alive_flags.push_back(is_instance_valid(p) and not p.dead)
+		print("BTWAVE start wave=%d idx=%d alive=%s" % [RunData.current_wave, my_player_index, str(alive_flags)])
 
 		call_deferred("multiplayer_ready")
 
@@ -278,7 +309,7 @@ func _physics_process(delta : float):
 
 	send_timer -= delta
 	if send_timer <= 0.0:
-		send_timer = SEND_RATE
+		send_timer = max(send_timer + SEND_RATE, 0.0)   # keep the remainder: 1/30 is two physics ticks and float error must not make it three
 		if steam_connection.is_host():
 			if ENABLE_DEBUG:
 				var send_before_us = Time.get_ticks_usec()
@@ -327,9 +358,67 @@ func _process(_delta):
 					_wave_timer.paused = false
 					steam_connection.send_round_start()
 
+		_apply_interpolation()
+		_bt_sync_report()
+
+
+# Draws every replica at its interpolated position. Client: host snapshots mapped onto our
+# clock. Host: remote players from the positions their machines report. Until the first
+# snapshot establishes the clock nothing is moved and replicas stay where they spawned.
+func _apply_interpolation() -> void:
+	var ip = _interp if _interpolating else _peer_interp
+	if not ip.has_clock():
+		return
+	var render_t : int = ip.render_time(OS.get_ticks_msec())
+	ip.underran = false
+	if _interpolating:
+		_interp_nodes(ip, render_t, client_enemies)
+		_interp_nodes(ip, render_t, client_pets)
+		_interp_nodes(ip, render_t, client_player_projectiles)
+		_interp_nodes(ip, render_t, client_enemy_projectiles)
+	for player_index in _players.size():
+		if player_index == my_player_index:
+			continue
+		var player = _players[player_index]
+		var key = -1 - player_index
+		if is_instance_valid(player) and not player.dead and ip.has(key):
+			player.position = ip.sample(key, render_t)
+	if ip.underran:
+		_bt_underruns += 1
+	_interp_prune_tick += 1
+	if _interp_prune_tick >= 120:
+		_interp_prune_tick = 0
+		ip.prune(render_t - INTERP_PRUNE_AGE_MS)
+
+
+# Nodes freed between snapshots (wave cleanup, pooling) are skipped; their buffers are dropped
+# by the death/removal handlers or, failing that, by prune().
+func _interp_nodes(ip, render_t : int, nodes : Dictionary) -> void:
+	for id in nodes:
+		var node = nodes[id]
+		if is_instance_valid(node) and ip.has(id):
+			node.position = ip.sample(id, render_t)
+
+
+# Client: every 10 s, how the snapshot stream is doing.
+func _bt_sync_report() -> void:
+	if not _interpolating:
+		return
+	var now = OS.get_ticks_msec()
+	var elapsed = now - _bt_sync_start_ms
+	if elapsed < 10000:
+		return
+	print("BTSYNC snaps_per_s=%.1f stale_dropped=%d interp_underruns=%d" % [_bt_snaps * 1000.0 / elapsed, _bt_stale, _bt_underruns])
+	_bt_sync_start_ms = now
+	_bt_snaps = 0
+	_bt_stale = 0
+	_bt_underruns = 0
+
 
 func _send_game_state() -> void:
 	var state_dict = {}
+	_state_t_out = OS.get_ticks_msec()
+	state_dict["T"] = _state_t_out
 
 	state_dict["WAVE_TIME"] = _wave_timer.time_left
 	state_dict["BONUS_GOLD"] = RunData.bonus_gold
@@ -366,7 +455,7 @@ func _send_game_state() -> void:
 	# rows_reported_dead names the second hole: die() was batched for a unit the spawner
 	# still lists as alive. The sample names the mechanic.
 	_btdead_tick += 1
-	if _btdead_tick >= 60:
+	if _btdead_tick >= 30:
 		_btdead_tick = 0
 		var rows_dead_flag = 0
 		var rows_reported_dead = 0
@@ -453,7 +542,7 @@ func _send_game_state() -> void:
 		_send_enemy_chunks(enemy_rows, snap_spawns)
 		# Same dense waves: the next-fattest sections ride their own packet too (BTSIZE at
 		# 110+ enemies: main ~1.2-1.4 KB with EP ~330, NEUTRALS ~220, ITEMS ~170).
-		var side = {"SEQ": _state_seq}
+		var side = {"SEQ": _state_seq, "T": _state_t_out}
 		for k in SIDE_STATE_KEYS:
 			side[k] = state_dict[k]
 			state_dict.erase(k)
@@ -491,8 +580,10 @@ var _side_seq : int = 0   # client: newest SEQ whose SIDE_STATE_KEYS were applie
 func _side_state_update(side : Dictionary) -> void:
 	var seq = int(side.get("SEQ", 0))
 	if seq <= _side_seq:
+		_bt_stale += 1
 		return
 	_side_seq = seq
+	_snap_t = int(side["T"])
 	_apply_side_keys(side)
 
 
@@ -525,7 +616,7 @@ func _send_enemy_chunks(enemy_rows : PoolIntArray, snap_spawns : Dictionary) -> 
 	var start = 0
 	while start < all_rows.size():
 		var chunk_rows := PoolIntArray(all_rows.slice(start, min(start + stride, all_rows.size()) - 1))
-		var chunk = {"SEQ": _state_seq, "CHUNK": int(start / stride), "OF": int(ceil(float(all_rows.size()) / stride)),
+		var chunk = {"SEQ": _state_seq, "T": _state_t_out, "CHUNK": int(start / stride), "OF": int(ceil(float(all_rows.size()) / stride)),
 				"ENEMIES": _pack_enemy_rows(chunk_rows)}
 		# Statics for ids new in this chunk ride along, same as in the whole snapshot.
 		if not snap_spawns.empty():
@@ -546,7 +637,9 @@ func _enemy_rows_update(chunk : Dictionary) -> void:
 	var seq = int(chunk.get("SEQ", 0))
 	var idx = int(chunk.get("CHUNK", 0))
 	if _chunk_seen.has(idx) and seq < _chunk_seen[idx][0]:
+		_bt_stale += 1
 		return
+	_snap_t = int(chunk["T"])
 	var spawns = chunk.get("BATCHED_ENEMY_SPAWNS", {})
 	for spawn_id in spawns:
 		client_enemy_statics[spawn_id] = spawns[spawn_id]
@@ -567,8 +660,12 @@ func _state_update(state_dict : Dictionary) -> void:
 	# late packet never rewinds positions. SEQ resets each wave (fresh Main scene instance).
 	var seq = state_dict.get("SEQ", 0)
 	if seq <= _last_state_seq:
+		_bt_stale += 1
 		return
 	_last_state_seq = seq
+	_bt_snaps += 1
+	_snap_t = int(state_dict["T"])
+	_interp.observe_clock(_snap_t, OS.get_ticks_msec())
 
 	var start_time : int = Time.get_ticks_usec()
 	var before : int
@@ -702,6 +799,7 @@ func _state_events(events_dict : Dictionary) -> void:
 			if not client_enemies[enemy_id].dead:
 				client_enemies[enemy_id].die()
 			client_enemies.erase(enemy_id)
+		_interp.forget(enemy_id)
 
 	# Host-authoritative player deaths (own player included: the client's local sim
 	# only moves it, all damage is computed on the host). .get: older hosts omit the key.
@@ -826,8 +924,15 @@ func _update_player_position(player_dict : Dictionary, player_index : int) -> vo
 			# flashes the dead player's bar out, and a signal here would put it back.
 			if not steam_connection.is_host() and player_dict.has(EntityState.ENTITY_STATE_CURRENT_HP):
 				player.current_stats.health = player_dict[EntityState.ENTITY_STATE_CURRENT_HP]
+			_interp.forget(-1 - player_index)
+			_peer_interp.forget(-1 - player_index)
 			return
 		player.call_deferred("update_external_player_position", player_dict)
+		var reported_pos = Vector2(player_dict[EntityState.ENTITY_STATE_X_POS], player_dict[EntityState.ENTITY_STATE_Y_POS])
+		if _interpolating:
+			_interp.push(-1 - player_index, _snap_t, reported_pos)
+		else:
+			_peer_interp.push(-1 - player_index, OS.get_ticks_msec(), reported_pos)
 
 	if not steam_connection.is_host():
 		_players_ui[player_index].call_deferred("update_level_label")
@@ -841,7 +946,7 @@ func _update_player_position(player_dict : Dictionary, player_index : int) -> vo
 		player.call_deferred("update_client_player", player_dict, player_index)
 
 		var things_to_process = _things_to_process_player_containers[player_index]
-		if player_dict[EntityState.ENTITY_STATE_PLAYER_NUM_UPGRADES] > things_to_process.upgrades._elements.size():
+		if player_dict.has(EntityState.ENTITY_STATE_PLAYER_NUM_UPGRADES) and player_dict[EntityState.ENTITY_STATE_PLAYER_NUM_UPGRADES] > things_to_process.upgrades._elements.size():
 			things_to_process.upgrades.add_element(ItemService.get_icon(Keys.icon_upgrade_to_process_hash), 1)
 
 
@@ -1038,6 +1143,8 @@ func _update_enemy(enemy_dict : Dictionary) -> void:
 	# entry so we never respawn a corpse (deaths ride a separate reliable channel now).
 	if _is_dead_blocked(enemy_id):
 		return
+	if _interpolating:
+		_interp.push(enemy_id, _snap_t, Vector2(enemy_dict["X_POS"], enemy_dict["Y_POS"]))
 	if client_enemies.has(enemy_id):
 		var enemy = client_enemies[enemy_id]
 
@@ -1575,13 +1682,16 @@ func _update_player_projectiles(rows, files : Array = []) -> void:
 		var player_projectile_dict = {"NETWORK_ID": network_id, "X_POS": px, "Y_POS": py,
 				"ROTATION": rot, "FILENAME": files[file_idx]}
 		current_projectiles[network_id] = true
+		if _interpolating:
+			_interp.push(network_id, _snap_t, Vector2(px, py))
 
 		if client_player_projectiles.has(network_id):
 			var projectile = client_player_projectiles[network_id]
 
 			if is_instance_valid(projectile):
-				projectile.position.x = player_projectile_dict["X_POS"]
-				projectile.position.y = player_projectile_dict["Y_POS"]
+				if not _interpolating:
+					projectile.position.x = player_projectile_dict["X_POS"]
+					projectile.position.y = player_projectile_dict["Y_POS"]
 				projectile.rotation = player_projectile_dict["ROTATION"]
 		else:
 			if not client_pending_ids.has(network_id):
@@ -1594,6 +1704,7 @@ func _update_player_projectiles(rows, files : Array = []) -> void:
 			if is_instance_valid(proj) and proj.get_parent() != null:
 				proj.queue_free()
 			client_player_projectiles.erase(network_id)
+			_interp.forget(network_id)
 
 
 func _spawn_player_projectile(player_projectile_dict : Dictionary) -> void:
@@ -1892,6 +2003,8 @@ func _update_pets(pets_array: Array) -> void:
 	for pet_dict in pets_array:
 		var network_id = pet_dict["NETWORK_ID"]
 		current_pets[network_id] = true
+		if _interpolating:
+			_interp.push(network_id, _snap_t, Vector2(pet_dict["X_POS"], pet_dict["Y_POS"]))
 		if client_pets.has(network_id):
 			var pet = client_pets[network_id]
 			if is_instance_valid(pet):
@@ -1908,6 +2021,7 @@ func _update_pets(pets_array: Array) -> void:
 		if is_instance_valid(client_pets[network_id]):
 			client_pets[network_id].queue_free()
 		client_pets.erase(network_id)
+		_interp.forget(network_id)
 
 
 func _spawn_pet(pet_dict: Dictionary) -> void:
@@ -2003,6 +2117,8 @@ func _update_enemy_projectiles(rows, files : Array = []) -> void:
 		var file_idx = file_byte & EP_FILE_MASK
 		var lit = (file_byte & EP_LIT_BIT) != 0
 		current_enemy_projectiles[network_id] = true
+		if _interpolating:
+			_interp.push(network_id, _snap_t, Vector2(px, py))
 
 		# A copy freed or pulled off the tree on this side (pooling, a local timer) while the
 		# host still has the projectile: forget it so it respawns below. Skipping it left the
@@ -2014,8 +2130,9 @@ func _update_enemy_projectiles(rows, files : Array = []) -> void:
 
 		if client_enemy_projectiles.has(network_id):
 			var enemy_projectile = client_enemy_projectiles[network_id]
-			enemy_projectile.position.x = px
-			enemy_projectile.position.y = py
+			if not _interpolating:
+				enemy_projectile.position.x = px
+				enemy_projectile.position.y = py
 			enemy_projectile.rotation = rot
 			_apply_laser_lit(enemy_projectile, lit)
 		else:
@@ -2043,6 +2160,7 @@ func _update_enemy_projectiles(rows, files : Array = []) -> void:
 			if is_instance_valid(proj) and proj.get_parent() != null:
 				proj.queue_free()
 			client_enemy_projectiles.erase(network_id)
+			_interp.forget(network_id)
 
 
 func _spawn_enemy_projectile(enemy_projectile_dict : Dictionary) -> void:

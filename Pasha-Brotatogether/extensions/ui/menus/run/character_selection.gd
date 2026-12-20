@@ -5,15 +5,16 @@ const ChatMessage = preload("res://mods-unpacked/Pasha-Brotatogether/ui/chat/cha
 const UsernameLabel = preload("res://mods-unpacked/Pasha-Brotatogether/ui/username_label.tscn")
 
 const MULTIPLAYER_CLIENT_PLAYER_TYPE = 10
+const SELECTION_SCREEN = "character"
+const KEY_RANDOM = "RANDOM"
+# Time for the deferred first focus of every seat to land, see _replay_selection_state.
+const SETTLE_SECONDS = 0.1
 
 var steam_connection
 var brotatogether_options
+var selection_sync
 
 var is_multiplayer_lobby = false
-
-var global_chat_panel
-var global_chat_messsages
-var global_chat_input
 
 var lobby_chat_panel
 var lobby_chat_messsages
@@ -24,30 +25,31 @@ var panel_parent_container
 var panels_array
 var visible_panel_index : int = 0
 
-# Mapped inventory item by item keys.  Used to reset focus based on external
-# calls.
+# Mapped inventory elements by character my_id ("RANDOM" for the random element). Used to
+# move a remote player's cursor.
 var inventory_by_string_key : Dictionary
 
-# Mapped Selections by item keys.  Kept independent of itnentory items to
-# avoid complications around randoms, locked items, etc.
+# Mapped CharacterData by my_id. Kept independent of inventory elements to avoid complications
+# around randoms and locked items.
 var selections_by_string_key : Dictionary
 
 var username_labels = []
-var external_focus = false
+
+# True while a table received from the host is being replayed on the widgets: the widgets'
+# own signals must not be sent back as intents.
+var _applying_state = false
+
+# Key each seat's panel currently shows, see _pick_for_seat.
+var _seat_shown_key = {}
 
 
 func _ready():
 	steam_connection = $"/root/SteamConnection"
-	steam_connection.connect("global_chat_received", self, "_received_global_chat")
 	steam_connection.connect("game_lobby_chat_received", self, "_received_lobby_chat")
-	steam_connection.connect("player_focused_character", self, "_player_focused_character")
-	steam_connection.connect("player_selected_character", self, "_player_selected_character")
-	steam_connection.connect("character_lobby_update", self, "_lobby_characters_updated")
-	steam_connection.connect("request_character_lobby_update", self, "_character_lobby_update_requested")
-	steam_connection.connect("character_selection_complete", self, "_host_character_selection_complete")
 	
-	# A join still reloads the scene (the simplest way to grow the vanilla panel set); a leave
-	# is handled in place so the remaining players keep their picks.
+	# A join still reloads the scene (the simplest way to grow the vanilla panel set); the
+	# picks survive in SelectionSync. A leave is handled in place so the remaining players
+	# keep their picks.
 	steam_connection.connect("lobby_players_updated", self, "reload_scene")
 	steam_connection.connect("lobby_roster_changed", self, "_on_lobby_roster_changed")
 	steam_connection.connect("lobby_slots_updated", self, "_refresh_slot_controls")
@@ -105,18 +107,6 @@ func _ready():
 			username_labels[index].text = steam_connection.lobby_member_names[index]
 		_build_slot_controls()
 		
-		global_chat_panel = ChatPanel.instance()
-		global_chat_panel.get_node("MarginContainer/VBoxContainer/HBoxContainer/ChatTitle").text = "Global Chat"
-		var global_chat_left_arrow = global_chat_panel.get_node("MarginContainer/VBoxContainer/HBoxContainer/LeftArrow")
-		_err = global_chat_left_arrow.connect("pressed", self, "_on_pressed_left_menu_arrow")
-		var global_chat_right_arrow = global_chat_panel.get_node("MarginContainer/VBoxContainer/HBoxContainer/RightArrow")
-		_err = global_chat_right_arrow.connect("pressed", self, "_on_pressed_right_menu_arrow")
-		panel_parent_container.add_child_below_node(_run_options_panel, global_chat_panel)
-		
-		global_chat_messsages = global_chat_panel.get_node("MarginContainer/VBoxContainer/ScrollContainer/ChatMessages")
-		global_chat_input = global_chat_panel.get_node("MarginContainer/VBoxContainer/ChatInput")
-		global_chat_input.connect("text_entered", self, "_on_global_chat_text_entered")
-		
 		lobby_chat_panel = ChatPanel.instance()
 		lobby_chat_panel.get_node("MarginContainer/VBoxContainer/HBoxContainer/ChatTitle").text = "Lobby Chat"
 		var lobby_chat_left_arrow = lobby_chat_panel.get_node("MarginContainer/VBoxContainer/HBoxContainer/LeftArrow")
@@ -129,7 +119,7 @@ func _ready():
 		lobby_chat_input = lobby_chat_panel.get_node("MarginContainer/VBoxContainer/ChatInput")
 		lobby_chat_input.connect("text_entered", self, "_on_lobby_chat_text_entered")
 		
-		panels_array = [_run_options_panel,  global_chat_panel, lobby_chat_panel]
+		panels_array = [_run_options_panel, lobby_chat_panel]
 		update_panel_visiblility()
 		
 		for member_index in steam_connection.lobby_members.size():
@@ -140,18 +130,32 @@ func _ready():
 				CoopService._add_player(100 + member_index, MULTIPLAYER_CLIENT_PLAYER_TYPE)
 			
 		for character_data in _get_all_possible_elements(0):
-			selections_by_string_key[character_item_to_string(character_data)] = character_data
+			selections_by_string_key[character_data.my_id] = character_data
 		
-		# Find the random element in the inventory
-		for character_data in _get_inventories()[0].get_children():
-			if character_data.is_random:
-				inventory_by_string_key[character_item_to_string(character_data)] = character_data
-				selections_by_string_key[character_item_to_string(character_data)] = character_data
-			else:
-				inventory_by_string_key[character_item_to_string(character_data.item)] = character_data
+		for element in _get_inventories()[0].get_children():
+			if element.is_random:
+				inventory_by_string_key[KEY_RANDOM] = element
+			elif element.item != null:
+				inventory_by_string_key[element.item.my_id] = element
 
 		for panel in _get_panels():
 			panel._small(true)
+		
+		# The zone is the host's call, it travels with the completed selection.
+		_zone_selection_button.disabled = not steam_connection.is_host()
+		
+		selection_sync = $"/root/SelectionSync"
+		selection_sync.connect("state_applied", self, "_on_selection_state_applied")
+		selection_sync.connect("selection_completed", self, "_on_selection_completed_net")
+		selection_sync.enter_screen(SELECTION_SCREEN, steam_connection.lobby_members.size())
+		get_tree().create_timer(SETTLE_SECONDS).connect("timeout", self, "_replay_selection_state")
+
+
+# The vanilla _ready queues a deferred first focus for every seat (element 0), itself deferring
+# the actual focus change once more. A table replayed before those land is overwritten by them.
+func _replay_selection_state() -> void:
+	if selection_sync.screen == SELECTION_SCREEN:
+		_apply_slots(selection_sync.slots)
 
 
 func _on_pressed_left_menu_arrow() -> void:
@@ -172,13 +176,6 @@ func update_panel_visiblility() -> void:
 			panels_array[index].visible = false
 
 
-func _received_global_chat(user, message) -> void:
-	var new_message_node = ChatMessage.instance()
-	new_message_node.message = message
-	new_message_node.username = user
-	global_chat_messsages.add_child(new_message_node)
-
-
 func _received_lobby_chat(user, message) -> void:
 	var new_message_node = ChatMessage.instance()
 	new_message_node.message = message
@@ -186,67 +183,15 @@ func _received_lobby_chat(user, message) -> void:
 	lobby_chat_messsages.add_child(new_message_node)
 
 
-func _on_global_chat_text_entered(message):
-	steam_connection.send_global_chat_message(message)
-	global_chat_input.clear()
-
-
 func _on_lobby_chat_text_entered(message):
 	steam_connection.send_lobby_chat_message(message)
 	lobby_chat_input.clear()
 
 
-func _on_element_focused(element:InventoryElement, inventory_player_index:int, _displayPanelData: bool = true) -> void:
-	._on_element_focused(element, inventory_player_index)
-	
+func _go_back() -> void:
 	if is_multiplayer_lobby:
-		var element_string = ""
-		if element.item != null:
-			element_string = element.item.name
-		elif element.is_random:
-			element_string = "RANDOM"
-		if not external_focus:
-			steam_connection.character_focused(element_string)
-		else:
-			external_focus = false
-
-
-func character_item_to_string(item : Resource) -> String:
-	if item == null:
-		return "RANDOM"
-	return item.name
-
-
-func _player_focused_character(player_index : int , character : String) -> void:
-	var selected_item = null
-	var focused_element = null
-	
-	if selections_by_string_key.has(character):
-		selected_item = selections_by_string_key[character]
-		
-	if inventory_by_string_key.has(character):
-		focused_element = inventory_by_string_key[character]
-		
-	_clear_selected_element(player_index)
-	_player_characters[player_index] = selected_item
-	if player_index < RunData.get_player_count() and player_index != steam_connection.get_my_index():
-		if focused_element != null:
-			if Utils.get_focus_emulator(player_index).focused_control != focused_element:
-				external_focus = true
-				Utils.get_focus_emulator(player_index).focused_control = focused_element
-	
-	var panel = _get_panels()[player_index]
-	
-	if panel.visible:
-		if selected_item != null:
-			if character == "RANDOM":
-				panel.set_custom_data("RANDOM", selected_item.get_inventory_icon())
-			else:
-				panel.set_data(selected_item, player_index)
-
-
-func _player_selected_character(player_index : int) -> void:
-	_set_selected_element(player_index)
+		selection_sync.leave_screen()
+	._go_back()
 
 
 func reload_scene() -> void:
@@ -254,21 +199,39 @@ func reload_scene() -> void:
 	var _error = get_tree().change_scene(MenuData.character_selection_scene)
 
 
-func _lobby_characters_updated(player_characters : Array, has_player_selected : Array) -> void:
-	for player_index in RunData.get_player_count():
-		if player_characters[player_index] != null:
-			_player_focused_character(player_index, player_characters[player_index])
+func character_key(character : Resource) -> String:
+	if character == null:
+		return KEY_RANDOM
+	return character.my_id
+
+
+# The selection key of a focused element, "" for one that cannot be picked (locked, special).
+func element_key(element : InventoryElement) -> String:
+	if element.is_random:
+		return KEY_RANDOM
+	if element.is_special or element.item == null:
+		return ""
+	return element.item.my_id
+
+
+func _on_element_focused(element:InventoryElement, inventory_player_index:int, _displayPanelData: bool = true) -> void:
+	# Elements focused by a direct call (no focus emulator signal in flight) belong to the
+	# seat the caller names, as in vanilla's hover path.
+	if is_multiplayer_lobby and FocusEmulatorSignal.get_player_index(element) < 0:
+		FocusEmulatorSignal.set_expected_control(element, inventory_player_index)
 	
-	var all_selected = true
-	for player_index in RunData.get_player_count():
-		if has_player_selected[player_index]:
-			_set_selected_element(player_index)
-		else:
-			all_selected = false
-			_clear_selected_element(player_index)
+	._on_element_focused(element, inventory_player_index)
 	
-	if all_selected and steam_connection.is_host():
-		_selections_completed_timer.start()
+	if not is_multiplayer_lobby or _applying_state or selection_sync == null:
+		return
+	# Only the local seat's cursor is the local player's pick: every other seat is a remote
+	# player's emulator, whose focus changes are replays of the host's table.
+	var player_index = FocusEmulatorSignal.get_player_index(element)
+	if player_index != steam_connection.get_my_index() or _has_player_selected[player_index]:
+		return
+	var key = element_key(element)
+	if key != "":
+		selection_sync.local_intent("focus", key)
 
 
 func _set_selected_element(player_index:int) -> void:
@@ -287,68 +250,158 @@ func _set_selected_element(player_index:int) -> void:
 			CoopService.listening_for_inputs = false
 			_selections_completed_timer.start()
 
-	if steam_connection.get_lobby_index_for_player(steam_connection.steam_id) == player_index:
-		steam_connection.character_selected()
+	if is_multiplayer_lobby and not _applying_state and player_index == steam_connection.get_my_index():
+		selection_sync.local_intent("confirm", _confirmed_key(player_index))
 
 
-func _character_lobby_update_requested() -> void:
-	var currently_focused_characters = []
-	for panel in _get_panels():
-		var selected_item = panel.item_data
-		if selected_item == null:
-			currently_focused_characters.push_back("RANDOM")
-		else:
-			currently_focused_characters.push_back(character_item_to_string(selected_item))
+func _clear_selected_element(player_index:int) -> void:
+	var was_selected = _has_player_selected[player_index]
 	
-	steam_connection.send_character_lobby_update(currently_focused_characters, _has_player_selected)
+	._clear_selected_element(player_index)
+	
+	if is_multiplayer_lobby and was_selected and not _applying_state and selection_sync != null and player_index == steam_connection.get_my_index():
+		selection_sync.local_intent("cancel", "")
+
+
+# The pick a seat just confirmed. A random press resolves to a random character right away in
+# vanilla, but the panel keeps saying RANDOM and the host draws the real one at the end.
+func _confirmed_key(player_index : int) -> String:
+	var element = _latest_focused_element[player_index]
+	if is_instance_valid(element) and element.is_random:
+		return KEY_RANDOM
+	return character_key(_player_characters[player_index])
+
+
+func _on_selection_state_applied(screen : String, slots : Array) -> void:
+	if screen == SELECTION_SCREEN:
+		_apply_slots(slots)
+
+
+func _apply_slots(slots : Array) -> void:
+	_applying_state = true
+	var my_index = steam_connection.get_my_index()
+	for player_index in int(min(slots.size(), RunData.get_player_count())):
+		if player_index == my_index:
+			_apply_own_slot(player_index, slots[player_index])
+		else:
+			_apply_remote_slot(player_index, slots[player_index])
+	_applying_state = false
+
+
+# The local seat belongs to the local widgets. The host's view of it is only taken over once
+# the host has seen the latest local action (its ACK_SEQ caught up), which is what restores a
+# pick the reload of this screen wiped.
+func _apply_own_slot(player_index : int, slot : Dictionary) -> void:
+	if int(slot["ACK_SEQ"]) < selection_sync.my_seq:
+		return
+	var confirmed = bool(slot["CONFIRMED"])
+	if confirmed == _has_player_selected[player_index]:
+		return
+	if not confirmed:
+		_clear_selected_element(player_index)
+		return
+	_pick_for_seat(player_index, str(slot["KEY"]), true)
+
+
+func _apply_remote_slot(player_index : int, slot : Dictionary) -> void:
+	var key = str(slot["KEY"])
+	var confirmed = bool(slot["CONFIRMED"])
+	if _has_player_selected[player_index]:
+		if confirmed and _player_characters[player_index] == selections_by_string_key.get(key):
+			return
+		_clear_selected_element(player_index)
+	_pick_for_seat(player_index, key, confirmed)
+
+
+# Show a seat's cursor and panel on `key`, and mark it selected when `confirmed`.
+func _pick_for_seat(player_index : int, key : String, confirmed : bool) -> void:
+	var is_local_seat = player_index == steam_connection.get_my_index()
+	var element = inventory_by_string_key.get(key)
+	if element != null:
+		var emulator = _get_focus_emulator(player_index)
+		if is_local_seat:
+			emulator.focused_control = element
+		else:
+			emulator.bt_set_remote_focus(element)
+	
+	# A remote seat's panel is only redrawn when its key changed: every broadcast replays all seats.
+	if is_local_seat or _seat_shown_key.get(player_index) != key:
+		_seat_shown_key[player_index] = key
+		var panel = _get_panels()[player_index]
+		panel.visible = true
+		if element != null and not element.is_random:
+			_display_element_panel_data(element, player_index)
+		else:
+			panel._show_random()
+	
+	if confirmed:
+		_player_characters[player_index] = selections_by_string_key.get(key)
+		._set_selected_element(player_index)
+
+
+func _random_available_character() -> CharacterData:
+	var available_elements : = []
+	for displayed_element in displayed_elements[0]:
+		if not displayed_element.is_locked and _get_item_disabled_update(displayed_element) == null and _get_item_disabled_dlc_stat(displayed_element) == "":
+			available_elements.push_back(displayed_element)
+	return Utils.get_rand_element(available_elements)
 
 
 func _on_selections_completed() -> void:
-	if is_multiplayer_lobby:
-		if not steam_connection.is_host():
-			return
-	else:
+	if not is_multiplayer_lobby:
 		._on_selections_completed()
 		return
+	# Only the host decides, once: the completion timer can fire again after the table was
+	# already handed out.
+	if not steam_connection.is_host() or selection_sync.screen != SELECTION_SCREEN:
+		return
 	
-	var currently_focused_characters = []
-	# Sad dupe of inner logic to make things simpler
+	if ProgressData.settings.zone_is_random:
+		var available_zone_ids = []
+		for i in range(_random_zone_index):
+			available_zone_ids.append(_zone_selection_button.get_item_id(i))
+		_setup_zone(available_zone_ids[randi() % available_zone_ids.size()])
+	
+	var slots = selection_sync.slots
+	var characters = []
 	for player_index in RunData.get_player_count():
-		var chosen_item = _get_panels()[player_index]
-		
-		var character = _player_characters[player_index]
-		if chosen_item.item_data == null:
-			var available_elements: = []
-			for element in ItemService.characters:
-				# 1.2: a character can need an item set the host has switched off.
-				if not element.is_locked and _get_item_disabled_update(element) == null:
-					available_elements.push_back(element)
-			character = Utils.get_rand_element(available_elements)
-			_player_characters[player_index] = character
-		
+		var key = str(slots[player_index]["KEY"]) if player_index < slots.size() else KEY_RANDOM
+		var character = selections_by_string_key.get(key)
+		if character == null:
+			character = _random_available_character()
+		_player_characters[player_index] = character
 		RunData.add_character(character, player_index)
-		currently_focused_characters.push_back(character_item_to_string(character))
+		characters.push_back(character.my_id)
 	
-	steam_connection.send_character_selection_completed(RunData.some_player_has_weapon_slots(), currently_focused_characters)
-	if RunData.some_player_has_weapon_slots():
-		_change_scene(MenuData.weapon_selection_scene)
-	else:
-		_change_scene(MenuData.difficulty_selection_scene)
-	
+	selection_sync.complete({
+		"SCREEN": SELECTION_SCREEN,
+		"CHARACTERS": characters,
+		"ZONE": RunData.current_zone,
+		"SOME_PLAYER_HAS_WEAPON_SLOTS": RunData.some_player_has_weapon_slots(),
+	})
 
-func _host_character_selection_complete(some_player_has_weapon_slots : bool, selected_characters : Array) -> void:
-	# Sad dupe of inner logic to make things simpler
-	for player_index in selected_characters.size():
-		if selected_characters[player_index] != null:
-			_player_focused_character(player_index, selected_characters[player_index])
+
+# Every peer, the host included (it already added the characters while deciding).
+func _on_selection_completed_net(screen : String, payload : Dictionary) -> void:
+	if screen != SELECTION_SCREEN:
+		return
 	
-	for player_index in RunData.get_player_count():
-		var character = _player_characters[player_index]
-		RunData.add_character(character, player_index)
+	if not steam_connection.is_host():
+		if int(payload["ZONE"]) != RunData.current_zone:
+			_setup_zone(int(payload["ZONE"]))
+		var characters = payload["CHARACTERS"]
+		for player_index in int(min(characters.size(), RunData.get_player_count())):
+			var character = selections_by_string_key.get(str(characters[player_index]))
+			if character == null:
+				push_error("[Brotatogether] host picked unknown character %s" % str(characters[player_index]))
+				return
+			_player_characters[player_index] = character
+			RunData.add_character(character, player_index)
 	
-	if some_player_has_weapon_slots:
+	if payload["SOME_PLAYER_HAS_WEAPON_SLOTS"]:
 		_change_scene(MenuData.weapon_selection_scene)
 	else:
+		RunData.add_starting_items_and_weapons()
 		_change_scene(MenuData.difficulty_selection_scene)
 
 
@@ -356,7 +409,7 @@ func _host_character_selection_complete(some_player_has_weapon_slots : bool, sel
 # Per slot (index = player index): Kick under an occupied name (host), a "Waiting for a
 # player..." box on the vanilla CoopJoinPanel of an empty slot (+ Lock for the host), and the
 # vanilla LockedPanel re-labelled "Slot locked" for a closed slot (+ Unlock for the host). Lock
-# state lives in SteamConnection.locked_slots (host publishes it; Steam's member limit follows).
+# state lives in SteamConnection.locked_slots (host publishes it with the roster).
 var _slot_kick_buttons := []
 var _slot_lock_buttons := []
 var _slot_unlock_buttons := []
@@ -381,13 +434,13 @@ func _build_slot_controls() -> void:
 			var holder = username_labels[i].get_parent()
 			holder.add_child(kick)
 			holder.move_child(kick, username_labels[i].get_index() + 1)
-		if host and i == 0:
-			var invite := Button.new()
-			invite.text = "Invite friends"
-			invite.connect("pressed", self, "_on_invite_pressed")
+		if i == 0 and brotatogether_options.room_code != "":
+			var room_label := Label.new()
+			room_label.text = "Room code: %s" % brotatogether_options.room_code
+			room_label.align = Label.ALIGN_CENTER
 			var holder0 = username_labels[0].get_parent()
-			holder0.add_child(invite)
-			holder0.move_child(invite, username_labels[0].get_index() + 1)
+			holder0.add_child(room_label)
+			holder0.move_child(room_label, username_labels[0].get_index() + 1)
 		_slot_kick_buttons.push_back(kick)
 
 		var wait_box : CenterContainer = null
@@ -480,8 +533,8 @@ func _on_kick_pressed(slot : int) -> void:
 	steam_connection.kick_player(slot)
 
 
-# A member left during character selection: drop its slot in place. Slots above it shift down,
-# so the per-slot selection arrays shift with them; the host then resyncs everyone.
+# A member left during character selection: drop its seat in place. Seats above it shift down,
+# so every seat is reset and replayed from the table (SelectionSync already compacted it).
 func _on_lobby_roster_changed(removed_indices : Array) -> void:
 	if not is_multiplayer_lobby:
 		return
@@ -494,26 +547,12 @@ func _on_lobby_roster_changed(removed_indices : Array) -> void:
 		# Raw device from connected_players: get_remapped_player_device is overridden by the
 		# AutoBattler to hand bot slots a debug device, which is not what _remove_player keys on.
 		var device = CoopService.connected_players[idx][0] if idx < CoopService.connected_players.size() else -1
-		if idx < _player_characters.size():
-			_player_characters.remove(idx)
-			_player_characters.push_back(null)
-		if idx < _has_player_selected.size():
-			_has_player_selected.remove(idx)
-			_has_player_selected.push_back(false)
 		if device != -1:
 			CoopService._remove_player(device)   # vanilla shrinks RunData + the panels via connected_players_updated
-	var was_selected := []
-	for i in RunData.get_player_count():
-		was_selected.push_back(i < _has_player_selected.size() and _has_player_selected[i])
-	for i in RunData.get_player_count():
-		var character = _player_characters[i] if i < _player_characters.size() else null
-		_player_focused_character(i, character_item_to_string(character))   # clears + refocuses the slot
-		if was_selected[i]:
-			._set_selected_element(i)
+	_seat_shown_key.clear()
+	_applying_state = true
+	for player_index in _has_player_selected.size():
+		_clear_selected_element(player_index)
+	_applying_state = false
 	_refresh_slot_controls()
-	if steam_connection.is_host():
-		_character_lobby_update_requested()
-
-
-func _on_invite_pressed() -> void:
-	steam_connection.invite_friends()
+	_apply_slots(selection_sync.slots)

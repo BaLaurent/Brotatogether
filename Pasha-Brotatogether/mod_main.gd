@@ -6,6 +6,8 @@ const BrotogetherOptions = preload("res://mods-unpacked/Pasha-Brotatogether/brot
 # script, before _init() installs the extensions, so any vanilla class it names gets loaded
 # too early (1.6.9: naming ShopItem broke retail 1.2's boot with 209 parse errors).
 const BT_HARNESS_PATH = "res://mods-unpacked/Pasha-Brotatogether/bt_harness.gd"
+# Loaded at runtime like the harness: selection_sync.gd names vanilla classes (see above).
+const SELECTION_SYNC_PATH = "res://mods-unpacked/Pasha-Brotatogether/net/selection_sync.gd"
 const MpMouse = preload("res://mods-unpacked/Pasha-Brotatogether/ui/mouse/mp_mouse.gd")
 
 const MOD_DIR = "Pasha-Brotatogether/"
@@ -15,12 +17,6 @@ var ext_dir = ""
 var trans_dir = ""
 
 func _init():
-	# Retail 1.2 has already initialised Steam (SteamPlatform) by the time mods load; a
-	# second steamInit() re-connects Steam.run_callbacks to idle_frame (boot-time "already
-	# connected" error). Test trees on LocalPlatform still need it.
-	if not Steam.loggedOn():
-		Steam.steamInit()
-	
 	dir = ModLoaderMod.get_unpacked_dir() + MOD_DIR
 	ext_dir = dir + "extensions/"
 	trans_dir = dir + "translations/"
@@ -78,6 +74,10 @@ func _ready():
 	var steam_connection = SteamConnection.new()
 	steam_connection.set_name("SteamConnection")
 	$"/root".call_deferred("add_child",steam_connection)
+
+	var selection_sync = load(SELECTION_SYNC_PATH).new()
+	selection_sync.set_name("SelectionSync")
+	$"/root".call_deferred("add_child", selection_sync)
 	
 	var options_node = BrotogetherOptions.new()
 	options_node.set_name("BrotogetherOptions")
