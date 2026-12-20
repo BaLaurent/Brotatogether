@@ -1,6 +1,7 @@
 extends SceneTree
 
-# Protocol tests against a running relay on 127.0.0.1:$RELAY_PORT (see tools/test_relay.sh).
+# Protocol tests against a running relay on $RELAY_HOST:$RELAY_PORT (default 127.0.0.1, see
+# tools/test_relay.sh). Room codes are fixed, so run it against an otherwise idle relay.
 
 const RelayClientScript = preload("res://net/relay_client.gd")
 
@@ -8,6 +9,7 @@ const SCENARIO_TIMEOUT_MS := 5000
 const QUIET_MS := 250
 
 var _port := 27700
+var _host := "127.0.0.1"
 var _recs := []
 var _failed := 0
 
@@ -75,6 +77,8 @@ func _initialize() -> void:
 	var env := OS.get_environment("RELAY_PORT")
 	if env != "":
 		_port = int(env)
+	if OS.get_environment("RELAY_HOST") != "":
+		_host = OS.get_environment("RELAY_HOST")
 	_run_all()
 
 
@@ -129,7 +133,7 @@ func _connect_client(room: String, role: String, member_name: String, extra: Dic
 	var hello := {"room": room, "name": member_name, "role": role, "compat": {"game": "1.2.0.7", "dlc": "", "mods": "test"}, "token": ""}
 	for k in extra:
 		hello[k] = extra[k]
-	var err: int = rec.client.connect_to_relay("127.0.0.1", _port, hello)
+	var err: int = rec.client.connect_to_relay(_host, _port, hello)
 	if err != OK:
 		push_error("connect_to_relay failed: %d" % err)
 	return rec

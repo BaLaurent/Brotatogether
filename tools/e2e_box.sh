@@ -2,7 +2,8 @@
 # Launch N harness-driven Brotato instances in the omabox box (after tools/box_game.sh N).
 # P1 hosts, the others join. Characters cycle through CHARS. Extra flags for one player:
 # EXTRA_P<n>="--bt-drop-at=2:5". Logs: <box home>/bt/pN/share/Brotato/logs/godot.log
-# Usage: RELAY=127.0.0.1:27700 tools/e2e_box.sh [players=3]
+# DELAY_MS=25 puts tools/udp_delay_proxy.py (25 ms each way) between the players and the in-box relay.
+# Usage: [RELAY=127.0.0.1:27700] [DELAY_MS=25] tools/e2e_box.sh [players=3]
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
@@ -15,8 +16,15 @@ omabox run -- pkill -x Brotato.x86_64 || true
 if [ "$RELAY" = 127.0.0.1:27700 ]; then
 	# The box has its own network namespace: the local relay runs inside it (log: <box home>/relay.log).
 	omabox run -- pkill -f relay_main.gd || true
+	omabox run -- pkill -f udp_delay_proxy.py || true
+	rm -f "$(omabox path --home)/relay.log" "$(omabox path --home)/proxy.log"
 	omabox run -d -- sh -c "cd '$ROOT' && RELAY_PORT=27700 stdbuf -oL -eL .tools/godot3/godot_server --path relay -s res://relay_main.gd > \$HOME/relay.log 2>&1" >/dev/null
 	omabox wait until -- sh -c 'grep -q LISTEN $HOME/relay.log'
+	if [ -n "${DELAY_MS:-}" ]; then
+		omabox run -d -- sh -c "python3 '$ROOT/tools/udp_delay_proxy.py' 27701 127.0.0.1:27700 $DELAY_MS > \$HOME/proxy.log 2>&1" >/dev/null
+		omabox wait until -- sh -c 'grep -q PROXY $HOME/proxy.log'
+		RELAY=127.0.0.1:27701
+	fi
 fi
 for p in $(seq 1 "$PLAYERS"); do
 	rm -f "$(omabox path --home)/bt/p$p/share/Brotato/logs/godot.log"

@@ -43,6 +43,8 @@ var _pop_before := false
 var _pop_after_0 := false
 var _pop_after_refocus := false
 var _mouse_test := false     # --bt-mouse-test: click / hover own and other panels in each co-op shop
+var _shop_hold := 0.0        # --bt-shop-hold=<s>: wait this long in each co-op shop before GO
+var _shop_buy := false       # --bt-shop-buy: buy the cheapest offer and reroll in each co-op shop
 var _mouse_scene := 0
 var _mouse_frames := 0
 var _mouse_done := {}
@@ -183,6 +185,10 @@ func _ready() -> void:
 			_player_name = a.substr(len("--bt-name="))
 		elif a == "--bt-key-test":
 			_key_test = true
+		elif a == "--bt-shop-buy":
+			_shop_buy = true
+		elif a.begins_with("--bt-shop-hold="):
+			_shop_hold = float(a.substr(len("--bt-shop-hold=")))
 		elif a == "--bt-mouse-test":
 			_mouse_test = true
 		elif a == "--bt-icon-test":
@@ -794,8 +800,45 @@ func _ap_shop(sc, scene) -> void:
 		print("BTHARNESS autoplay shop: combine test owns GO, harness skipping")
 		return
 	if _local_idx < pc and scene.has_method("_on_GoButton_pressed"):
+		if _shop_buy:
+			_shop_buy_and_reroll(scene)
+		if _shop_hold > 0.0:
+			yield(get_tree().create_timer(_shop_hold), "timeout")
+			if not is_instance_valid(scene) or scene != get_tree().current_scene:
+				return
+		if _shop_buy:
+			_print_shop_state()
 		scene._on_GoButton_pressed(_local_idx)
 		print("BTHARNESS autoplay shop: GO pressed for player %d" % _local_idx)
+
+
+# --bt-shop-buy: the local player buys its cheapest affordable shop offer (as a click on its
+# buy button does) and rerolls once, so buys and rerolls cross the network every shop.
+func _shop_buy_and_reroll(scene) -> void:
+	var container = scene._get_shop_items_container(_local_idx)
+	var best = null
+	for shop_item in container._shop_items:
+		if not is_instance_valid(shop_item) or not shop_item.active or shop_item.item_data == null or shop_item.item_data.is_meca:
+			continue
+		if shop_item.value <= RunData.get_player_gold(_local_idx) and (best == null or shop_item.value < best.value):
+			best = shop_item
+	var gold_before = RunData.get_player_gold(_local_idx)
+	if best != null:
+		print("BTSHOPBUY wave=%d idx=%d item=%s price=%d gold=%d" % [RunData.current_wave, _local_idx, best.item_data.my_id, best.value, gold_before])
+		container.on_shop_item_buy_button_pressed(best)
+	scene._on_RerollButton_pressed(_local_idx)
+
+
+# Every peer prints the same line at the end of the hold; they must all agree.
+func _print_shop_state() -> void:
+	var items = []
+	var weapons = []
+	var gold = []
+	for p in RunData.get_player_count():
+		items.push_back(RunData.get_player_items(p).size())
+		weapons.push_back(RunData.get_player_weapons(p).size())
+		gold.push_back(RunData.get_player_gold(p))
+	print("BTSHOPSTATE wave=%d items=%s weapons=%s gold=%s" % [RunData.current_wave, str(items), str(weapons), str(gold)])
 
 
 func _curse_gift_tick(scene) -> void:
