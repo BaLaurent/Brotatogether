@@ -45,6 +45,8 @@ var _pop_after_refocus := false
 var _mouse_test := false     # --bt-mouse-test: click / hover own and other panels in each co-op shop
 var _shop_hold := 0.0        # --bt-shop-hold=<s>: wait this long in each co-op shop before GO
 var _shop_buy := false       # --bt-shop-buy: buy the cheapest offer and reroll in each co-op shop
+var _hover_storm := false    # --bt-hover-storm: in each co-op shop hold, sweep the local cursor across own panel every 100 ms
+var _double_press := false   # --bt-double-press: press every post-wave choice twice, 250 ms apart (an impatient click)
 var _mouse_scene := 0
 var _mouse_frames := 0
 var _mouse_done := {}
@@ -196,6 +198,10 @@ func _ready() -> void:
 			_shop_buy = true
 		elif a.begins_with("--bt-shop-hold="):
 			_shop_hold = float(a.substr(len("--bt-shop-hold=")))
+		elif a == "--bt-hover-storm":
+			_hover_storm = true
+		elif a == "--bt-double-press":
+			_double_press = true
 		elif a == "--bt-mouse-test":
 			_mouse_test = true
 		elif a == "--bt-icon-test":
@@ -820,6 +826,9 @@ func _ap_shop(sc, scene) -> void:
 			_shop_buy_and_reroll(scene)
 			_shop_focus_walk(scene)
 		if _shop_hold > 0.0:
+			if _hover_storm:
+				# Stops 2 s before GO so the cursors settle and BTSHOPFOCUS can agree.
+				_hover_storm_run(scene, max(0.0, _shop_hold - 2.0))
 			yield(get_tree().create_timer(_shop_hold), "timeout")
 			if not is_instance_valid(scene) or scene != get_tree().current_scene:
 				return
@@ -871,6 +880,28 @@ func _shop_focus_walk(scene) -> void:
 	yield(get_tree(), "idle_frame")   # focus_player_control assigns deferred
 	if is_instance_valid(scene):
 		print("BTSHOPFOCUSSET wave=%d idx=%d own=%s" % [RunData.current_wave, _local_idx, str(scene._focus_dictionary_for_player(_local_idx))])
+
+
+# --bt-hover-storm: a mouse swept over the local panel (shop offers, owned weapons and items),
+# one new cursor target every 100 ms for `duration` seconds.
+func _hover_storm_run(scene, duration: float) -> void:
+	var end_ms = OS.get_ticks_msec() + int(duration * 1000.0)
+	var moves = 0
+	while OS.get_ticks_msec() < end_ms:
+		yield(get_tree().create_timer(0.1), "timeout")
+		if not is_instance_valid(scene) or scene != get_tree().current_scene:
+			return
+		var targets = []
+		for offer in scene._bt_shop_item_nodes(_local_idx):
+			targets.push_back(offer._button)
+		var gear = scene._get_gear_container(_local_idx)
+		targets.append_array(gear.weapons_container._elements.get_children())
+		targets.append_array(gear.items_container._elements.get_children())
+		if targets.empty():
+			continue
+		Utils.focus_player_control(targets[moves % targets.size()], _local_idx)
+		moves += 1
+	print("BTHARNESS hover storm done: %d moves (player %d)" % [moves, _local_idx])
 
 
 # Every peer prints the same lines at the end of the hold; they must all agree.
@@ -1000,12 +1031,22 @@ func _ap_postwave_tick(sc, scene) -> void:
 		pc._on_TakeButton_pressed()
 		_chooser_cooldown = CHOOSER_COOLDOWN_FRAMES
 		_chooser_idle_frames = 0
+		if _double_press and not sc.is_host():
+			yield(get_tree().create_timer(0.12), "timeout")
+			if is_instance_valid(pc):
+				print("BTHARNESS postwave: take again (double press, player %d)" % _local_idx)
+				pc._on_TakeButton_pressed()
 	elif pc._upgrades_container.visible and pc._old_upgrades.size() > 0:
 		var up = pc._old_upgrades[0]
 		print("BTHARNESS postwave: choose upgrade %s (player %d, wave %d, is_host=%s)" % [str(up.my_id), _local_idx, RunData.current_wave, str(sc.is_host())])
 		pc._on_choose_button_pressed(up)
 		_chooser_cooldown = CHOOSER_COOLDOWN_FRAMES
 		_chooser_idle_frames = 0
+		if _double_press and not sc.is_host():
+			yield(get_tree().create_timer(0.12), "timeout")
+			if is_instance_valid(pc):
+				print("BTHARNESS postwave: choose again %s (double press, player %d)" % [str(up.my_id), _local_idx])
+				pc._on_choose_button_pressed(up)
 	else:
 		# Chooser visible for us but nothing actionable: log what we're looking at, ~once/2s.
 		_chooser_idle_frames += 1

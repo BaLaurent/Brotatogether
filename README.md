@@ -19,6 +19,9 @@ sync are reworked.
 
 Tout le monde doit avoir **la même version** du mod, sinon la connexion est refusée.
 
+Déconnecté en pleine partie ? Le jeu se reconnecte tout seul pendant 2 minutes. S'il a planté ou a
+été relancé, retourne dans **Multiplayer** et clique **Join** avec le même code et le même nom.
+
 Désinstaller : supprime `override.cfg` et `mods/Pasha-Brotatogether.zip` du dossier du jeu.
 
 ## Install (EN)
@@ -34,6 +37,9 @@ Désinstaller : supprime `override.cfg` et `mods/Pasha-Brotatogether.zip` du dos
    - the others type the code and click **Join**.
 
 Everyone needs **the same version** of the mod, otherwise the connection is refused.
+
+Disconnected mid-run? The game reconnects by itself for 2 minutes. If it crashed or was restarted,
+go back to **Multiplayer** and click **Join** with the same room code and the same name.
 
 Uninstall: delete `override.cfg` and `mods/Pasha-Brotatogether.zip` from the game folder.
 

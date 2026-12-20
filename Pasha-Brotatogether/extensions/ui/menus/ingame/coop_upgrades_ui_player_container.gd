@@ -4,6 +4,10 @@ var steam_connection
 var brotatogether_options
 var in_multiplayer_game = false
 
+# Client: the host's chooser step for this player, from the last snapshot (main.gd _update_menu).
+# Every press sends it, so the host can drop a press made on a screen it has already left.
+var bt_step := 0
+
 
 func _ready():
 	steam_connection = $"/root/SteamConnection"
@@ -11,44 +15,33 @@ func _ready():
 	in_multiplayer_game = brotatogether_options.in_multiplayer_game
 
 
+func _bt_client() -> bool:
+	return in_multiplayer_game and not steam_connection.is_host()
+
+
 func _on_RerollButton_pressed() -> void:
-	if in_multiplayer_game:
-		if steam_connection.is_host():
-			._on_RerollButton_pressed()
-		else:
-			steam_connection.send_main_scene_client_reroll_button_ressed()
+	if _bt_client():
+		steam_connection.send_chooser_action("reroll", {"STEP": bt_step})
 	else:
 		._on_RerollButton_pressed()
 
 
 func _on_choose_button_pressed(upgrade: UpgradeData) -> void:
-	if in_multiplayer_game:
-		if steam_connection.is_host():
-			._on_choose_button_pressed(upgrade)
-		else:
-			var upgrade_dict = {
-				"UPGRADE_ID" : upgrade.my_id
-			}
-			steam_connection.send_main_scene_client_choose_upgrade_pressed(upgrade_dict)
+	if _bt_client():
+		steam_connection.send_chooser_action("choose", {"UPGRADE_ID": upgrade.my_id, "STEP": bt_step})
 	else:
 		._on_choose_button_pressed(upgrade)
 
 
 func _on_TakeButton_pressed():
-	if in_multiplayer_game:
-		if steam_connection.is_host():
-			._on_TakeButton_pressed()
-		else:
-			steam_connection.send_main_scene_client_take_button_pressed()
+	if _bt_client():
+		steam_connection.send_chooser_action("take", {"STEP": bt_step})
 	else:
 		._on_TakeButton_pressed()
 
 
 func _on_DiscardButton_pressed():
-	if in_multiplayer_game:
-		if steam_connection.is_host():
-			._on_DiscardButton_pressed()
-		else:
-			steam_connection.send_main_scene_client_discard_button_pressed()
+	if _bt_client():
+		steam_connection.send_chooser_action("discard", {"STEP": bt_step})
 	else:
 		._on_DiscardButton_pressed()

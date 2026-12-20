@@ -4,7 +4,6 @@ const ChatPanel = preload("res://mods-unpacked/Pasha-Brotatogether/ui/chat_panel
 const ChatMessage = preload("res://mods-unpacked/Pasha-Brotatogether/ui/chat/chat_message.tscn")
 const UsernameLabel = preload("res://mods-unpacked/Pasha-Brotatogether/ui/username_label.tscn")
 
-const MULTIPLAYER_CLIENT_PLAYER_TYPE = 10
 const SELECTION_SCREEN = "character"
 const KEY_RANDOM = "RANDOM"
 # Time for the deferred first focus of every seat to land, see _replay_selection_state.
@@ -122,13 +121,8 @@ func _ready():
 		panels_array = [_run_options_panel, lobby_chat_panel]
 		update_panel_visiblility()
 		
-		for member_index in steam_connection.lobby_members.size():
-			var member_id = steam_connection.lobby_members[member_index]
-			if member_id == steam_connection.steam_id:
-				CoopService._add_player(0, MULTIPLAYER_CLIENT_PLAYER_TYPE)
-			else:
-				CoopService._add_player(100 + member_index, MULTIPLAYER_CLIENT_PLAYER_TYPE)
-			
+		CoopService.bt_add_network_players(steam_connection.lobby_members, steam_connection.steam_id)
+
 		for character_data in _get_all_possible_elements(0):
 			selections_by_string_key[character_data.my_id] = character_data
 		

@@ -16,7 +16,12 @@ func _bt_forward(action : String, weapon_data : WeaponData, player_index : int, 
 	_popup_manager.reset_focus(player_index)
 	var weapon_index = RunData.get_player_weapons(player_index).find(weapon_data)
 	if weapon_index >= 0:
-		$"/root/SteamConnection".send_main_scene_weapon_action(action, weapon_index, upgraded_weapon_dict)
+		$"/root/SteamConnection".send_chooser_action("weapon", {
+			"ACTION": action,
+			"WEAPON_INDEX": weapon_index,
+			"UPGRADED": upgraded_weapon_dict,
+			"STEP": _get_player_container(player_index).bt_step,
+		})
 
 
 func _on_weapon_combine_button_pressed(weapon_data: WeaponData, player_index: int) -> void :

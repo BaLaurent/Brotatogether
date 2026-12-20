@@ -164,6 +164,10 @@ const WEAPON_ROW_STRIDE := 5
 var _enemy_statics_sent := {}   # host: network_ids whose spawn statics have been sent this wave
 var client_enemy_statics := {}  # client: network_id -> [filename, resource_path] from spawn events
 
+# Host: per player, how many of its wave-end chooser presses were applied this wave. It rides
+# UPGRADE_MENU_STATUS (STEP) and every client press echoes the STEP its screen showed.
+var _bt_chooser_step := [0, 0, 0, 0]
+
 var _spawning_ghosts: bool = false
 const GHOST_DELAY_MSEC: int = 100
 var _ghost_queue: Array = []
@@ -265,11 +269,7 @@ func _ready():
 		steam_connection.connect("client_position", self, "_update_player_position")
 		steam_connection.connect("client_menu_focus", self, "_update_client_focus")
 
-		steam_connection.connect("client_main_scene_reroll_button_pressed", self, "_client_reroll_button_pressed")
-		steam_connection.connect("client_main_scene_choose_upgrade_pressed", self, "_client_choose_upgrade_button_pressed")
-		steam_connection.connect("client_main_scene_take_button_pressed", self, "_client_take_button_pressed")
-		steam_connection.connect("client_main_scene_discard_button_pressed", self, "_client_discard_button_pressed")
-		steam_connection.connect("client_main_scene_weapon_action", self, "_client_weapon_action")
+		steam_connection.connect("client_chooser_action", self, "_client_chooser_action")
 
 		steam_connection.connect("host_entered_shop", self, "_host_entered_shop")
 
@@ -2367,6 +2367,7 @@ func _host_menu_status() -> Dictionary:
 				player_menu_dict["ITEM_ID"] = player_container._item_data.my_id
 
 			player_menu_dict["FOCUS"] = _string_for_menu_focus(player_container)
+			player_menu_dict["STEP"] = _bt_chooser_step[player_index]
 			player_menus.push_back(player_menu_dict)
 		menu_dict["PLAYER_MENUS"] = player_menus
 
@@ -2387,6 +2388,7 @@ func _update_menu(menu_dict : Dictionary) -> void:
 	for player_index in RunData.get_player_count():
 		var player_container = _coop_upgrades_ui._get_player_container(player_index)
 		var player_menu_dict = player_menus[player_index]
+		player_container.bt_step = int(player_menu_dict.get("STEP", 0))
 
 		var showing_player_items_container = player_menu_dict["SHOWING_ITEMS"]
 		var showing_player_upgrades_container = player_menu_dict["SHOWING_UPGRADES"]
@@ -2503,42 +2505,50 @@ func _focus_for_string(player_container : CoopUpgradesUIPlayerContainer, focus_k
 		player_container.focus_emulator.focused_control = requested_focused_control
 
 
-func _client_reroll_button_pressed(player_index : int) -> void:
+# Host: a client's press in its wave-end chooser. A press made on an older screen than the
+# host's (a double click, a key repeat, a press still in flight when the host moved on) is
+# dropped: applied, it would pick or take on the next screen in the player's place.
+func _client_chooser_action(action : String, data : Dictionary, player_index : int) -> void:
+	if player_index < 0 or player_index >= RunData.get_player_count() or not is_instance_valid(_coop_upgrades_ui):
+		return
+	var step := int(data.get("STEP", -1))
+	if step != _bt_chooser_step[player_index]:
+		print("BTCHOOSER p%d %s dropped: step %d, host is at %d" % [player_index, action, step, _bt_chooser_step[player_index]])
+		return
+	_bt_chooser_step[player_index] += 1
+	print("BTCHOOSER p%d %s step=%d" % [player_index, action, step])
 	var player_container = _coop_upgrades_ui._get_player_container(player_index)
-	player_container._on_RerollButton_pressed()
-
-
-func _client_choose_upgrade_button_pressed(upgrade_dict : Dictionary, player_index : int) -> void:
-	var player_container = _coop_upgrades_ui._get_player_container(player_index)
-	for upgrade_candidate in ItemService.upgrades:
-		if upgrade_candidate.my_id == upgrade_dict["UPGRADE_ID"]:
-			player_container._on_choose_button_pressed(upgrade_candidate.duplicate())
-
-
-func _client_take_button_pressed(player_index : int) -> void:
-	var player_container = _coop_upgrades_ui._get_player_container(player_index)
-	player_container._on_TakeButton_pressed()
-
-
-func _client_discard_button_pressed(player_index : int) -> void:
-	var player_container = _coop_upgrades_ui._get_player_container(player_index)
-	player_container._on_DiscardButton_pressed()
+	match action:
+		"reroll":
+			player_container._on_RerollButton_pressed()
+		"choose":
+			var upgrade = ItemService.get_element_safe(ItemService.upgrades, str(data.get("UPGRADE_ID", "")))
+			if upgrade != null:
+				player_container._on_choose_button_pressed(upgrade.duplicate())
+		"take":
+			player_container._on_TakeButton_pressed()
+		"discard":
+			player_container._on_DiscardButton_pressed()
+		"weapon":
+			_client_weapon_action(data, player_index)
 
 
 # Host: a client combined / recycled / meca-upgraded an owned weapon in its wave-end crate
 # chooser (1.2; the upgrades_ui extension forwards it instead of running it locally).
-func _client_weapon_action(action : String, weapon_index : int, upgraded_weapon_dict : Dictionary, player_index : int) -> void:
+func _client_weapon_action(data : Dictionary, player_index : int) -> void:
 	var weapons = RunData.get_player_weapons(player_index)
-	if weapon_index < 0 or weapon_index >= weapons.size() or not is_instance_valid(_coop_upgrades_ui):
+	var weapon_index := int(data.get("WEAPON_INDEX", -1))
+	if weapon_index < 0 or weapon_index >= weapons.size():
 		return
 	var weapon = weapons[weapon_index]
-	match action:
+	match str(data.get("ACTION", "")):
 		"combine":
 			_coop_upgrades_ui._on_weapon_combine_button_pressed(weapon, player_index)
 		"discard":
 			_coop_upgrades_ui._on_weapon_discard_button_pressed(weapon, player_index)
 		"meca":
-			if not upgraded_weapon_dict.has("my_id"):
+			var upgraded_weapon_dict = data.get("UPGRADED", {})
+			if not upgraded_weapon_dict is Dictionary or not upgraded_weapon_dict.has("my_id"):
 				return
 			var catalogue = ItemService.get_element_safe(ItemService.weapons, upgraded_weapon_dict["my_id"])
 			if catalogue == null:

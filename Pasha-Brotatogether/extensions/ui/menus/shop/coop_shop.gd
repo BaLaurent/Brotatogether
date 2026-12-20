@@ -59,6 +59,10 @@ var player_in_scene = [true, false, false, false]
 var waiting_to_start_shop = false
 
 var _bt_last_sent_focus := ""
+# Player index -> the last cursor that player sent us. A rebuild of its panel from the host's
+# state puts it back: the host's view of another player's cursor lags (and is empty while the
+# host rebuilds that player's panel), the player's own message does not.
+var _bt_remote_focus := {}
 
 # Force clients to update their focus, this syncs up focus after inventory
 # changes (buys, discards, etc) and prevents the client focus from disappearing
@@ -91,7 +95,6 @@ func _ready():
 
 		steam_connection.connect("client_status_received", self, "_client_status_received")
 		steam_connection.connect("shop_lobby_update", self, "_update_shop")
-		steam_connection.connect("client_shop_focus_updated", self, "_client_shop_focus_updated")
 		steam_connection.connect("client_shop_go_button_pressed", self, "_client_shop_go_button_pressed")
 		steam_connection.connect("client_shop_discard_weapon", self, "_client_shop_discard_weapon")
 		steam_connection.connect("client_shop_combine_weapon", self, "_client_shop_combine_weapon")
@@ -102,7 +105,7 @@ func _ready():
 		steam_connection.connect("client_shop_reroll", self, "_client_shop_reroll")
 		steam_connection.connect("client_shop_lock_item", self, "_client_shop_lock_item")
 		steam_connection.connect("client_shop_unlock_item", self, "_client_shop_unlock_item")
-		steam_connection.connect("client_shop_focus_inventory_element", self, "_client_focused_inventory_element")
+		steam_connection.connect("shop_focus_received", self, "_on_shop_focus_received")
 		steam_connection.connect("client_shop_requested", self, "send_shop_state")
 		steam_connection.connect("close_popup", self, "_remote_close_client_popup")
 		steam_connection.connect("receive_leave_shop", self, "_receive_leave_shop")
@@ -146,33 +149,23 @@ func _client_status_received(client_data : Dictionary, player_index : int) -> vo
 			player_in_scene[player_index] = true
 
 
-func _on_element_focused(element: InventoryElement, player_index: int)->void :
-	._on_element_focused(element,player_index)
-
-	if in_multiplayer_game and not is_self_call:
-		steam_connection.shop_focus_inventory_element(_dictionary_for_focus_inventory_element(element, player_index))
-
-
-func _on_net_message(message_type : int, _data : Dictionary, sender_index : int) -> void:
+func _on_net_message(message_type : int, data : Dictionary, sender_index : int) -> void:
 	if message_type != SteamConnectionScript.MessageType.MESSAGE_TYPE_SHOP_RESYNC_REQUEST:
 		return
 	if steam_connection.is_host() and sender_index >= 0 and not waiting_to_start_shop:
-		_bt_serve_resync(sender_index)
+		_bt_serve_resync(sender_index, bool(data.get("OWN", true)))
 
 
 # Host: re-send the shop state to the requesting player (the broadcast also refreshes every other
-# peer's view of that player). At most once per second per player.
-func _bt_serve_resync(player_index : int) -> void:
+# peer's view of that player). own=false: the requester missed another player's cursor, so only
+# the other panels need a refresh and its own (cursor included) is left alone. At most once per
+# second per player.
+func _bt_serve_resync(player_index : int, own : bool) -> void:
 	var now := OS.get_ticks_msec()
 	if now - _bt_resync_served_ms.get(player_index, -RESYNC_INTERVAL_MS) < RESYNC_INTERVAL_MS:
 		return
 	_bt_resync_served_ms[player_index] = now
-	send_shop_state([player_index])
-
-
-func _client_shop_focus_updated(shop_item_string : String, player_index : int) -> void:
-	var parts := _bt_split_shop_item_string(shop_item_string)
-	_set_client_focus_for_player({"TYPE": "SHOP_ITEM", "ID": parts[0], "OCC": parts[1]}, player_index)
+	send_shop_state([player_index] if own else [])
 
 
 func _on_shop_item_focused(shop_item: ShopItem, player_index : int) -> void:
@@ -182,10 +175,12 @@ func _on_shop_item_focused(shop_item: ShopItem, player_index : int) -> void:
 			return
 		._on_shop_item_focused(shop_item, player_index)
 		_bt_hide_offpage_popup(player_index)   # the popup manager just displayed it
-		if not is_self_call and (is_me or steam_connection.is_host()):
+		if not is_self_call and steam_connection.is_host() and not pending_force_focus.empty():
+			# The game's own refocus after a buy / reroll / lock the host ran for a player: send
+			# that player's panel again, cursor included (CHANGED_PLAYERS), so it follows.
 			var players_to_force = pending_force_focus.duplicate()
 			pending_force_focus.clear()
-			steam_connection.shop_item_focused(_string_for_shop_item(shop_item), players_to_force)
+			steam_connection.request_shop_update(players_to_force)
 	else:
 		._on_shop_item_focused(shop_item, player_index)
 
@@ -504,7 +499,6 @@ func _update_shop(shop_dictionary : Dictionary) -> void:
 	if not shop_dictionary.has("PLAYERS"):
 		print("WARNING - received shop update without PLAYERS element, ignoring; data:", shop_dictionary)
 		return
-
 	if steam_connection.is_host():
 		print("WARNING - host shouldn't be updating for remote, returning; data:", shop_dictionary)
 		return
@@ -581,10 +575,17 @@ func _update_shop(shop_dictionary : Dictionary) -> void:
 		_bt_reset_item_caches(player_index)
 		_get_shop_items_container(player_index).set_shop_items(_shop_items[player_index])
 
-		if player_dict.has("FOCUS"):
+		var focus = player_dict.get("FOCUS", null)
+		if shop_dictionary["CHANGED_PLAYERS"].has(player_index):
+			# The host moved this player's cursor itself (its refocus after that player's buy,
+			# reroll or lock): its view is the newest.
+			_bt_remote_focus.erase(player_index)
+		elif _bt_remote_focus.has(player_index):
+			focus = _bt_remote_focus[player_index]
+		if focus is Dictionary:
 			# Deferred: set_shop_items queues the game's own (positional) refocus, which would
 			# otherwise land after ours and leave this player's cursor on a different offer.
-			call_deferred("_set_client_focus_for_player", player_dict["FOCUS"], player_index)
+			call_deferred("_set_client_focus_for_player", focus, player_index)
 		else:
 			print_debug("WARN - missing focus for player ", player_index, " ", player_dict)
 
@@ -682,22 +683,20 @@ func _dictionary_for_inventory_item(inventory_element : InventoryElement) -> Dic
 			item_dict["CURSED"] = true
 			item_dict["CURSE_FACTOR"] = _bt_curse_factor(item_data)
 	_bt_add_full(item_dict, item_data)
-
 	return item_dict
 
 
-func _client_focused_inventory_element(data : Dictionary, player_index : int) -> void:
-	_set_client_focus_for_player(data, player_index)
+# Another player's cursor moved (steam_connection send_shop_focus).
+func _on_shop_focus_received(focus_dict : Dictionary, player_index : int) -> void:
+	_bt_remote_focus[player_index] = focus_dict
+	if not waiting_to_start_shop:
+		_set_client_focus_for_player(focus_dict, player_index)
 
 
 # Focus targets are addressed by content, never by position: the two sides' containers are built
 # independently and a positional index drifts as soon as one differs. SHOP_ITEM, WEAPON and ITEM
 # carry the element id plus OCC, its occurrence index among the same-id elements of that
 # container. An empty dictionary means "no focus".
-func _dictionary_for_focus_inventory_element(element: InventoryElement, player_index : int) -> Dictionary:
-	return _bt_focus_dict_for_control(element, player_index)
-
-
 func _bt_focus_dict_for_control(control, player_index : int) -> Dictionary:
 	if control == null or not is_instance_valid(control):
 		return {}
@@ -763,11 +762,12 @@ func _bt_find_inventory_element(elements : Array, item_id : String, occurrence :
 	return null
 
 
-# The ShopItem nodes of a player's shop that currently hold an item, in container order.
+# The ShopItem nodes of a player's shop that currently offer an item, in container order. A
+# bought (deactivated) slot keeps its old item_data, which differs between peers: it is no offer.
 func _bt_shop_item_nodes(player_index : int) -> Array:
 	var shop_items : Array = []
 	for child in _get_shop_items_container(player_index).get_children():
-		if child is ShopItem and child.item_data != null:
+		if child is ShopItem and child.item_data != null and child.active:
 			shop_items.push_back(child)
 	return shop_items
 
@@ -777,7 +777,7 @@ func _bt_shop_item_occurrence(shop_item : ShopItem) -> int:
 	for sibling in shop_item.get_parent().get_children():
 		if sibling == shop_item:
 			break
-		if sibling is ShopItem and sibling.item_data != null and sibling.item_data.my_id == shop_item.item_data.my_id:
+		if sibling is ShopItem and sibling.item_data != null and sibling.active and sibling.item_data.my_id == shop_item.item_data.my_id:
 			occurrence += 1
 	return occurrence
 
@@ -1084,24 +1084,32 @@ func _bt_clear_focus(player_index : int) -> void:
 	is_self_call = false
 
 
+# A focus dictionary names a control this side does not have. The host asks the sender's panel to
+# be resent. A client asks for a refresh of the other panels only (another player's cursor reached
+# us before the host's state with its new offers; _bt_remote_focus puts it back on the rebuild);
+# its own panel is refreshed only when its own cursor missed.
 func _bt_report_focus_miss(focus_dict : Dictionary, player_index : int) -> void:
 	var now := OS.get_ticks_msec()
 	if now - _bt_last_miss_log_ms >= RESYNC_INTERVAL_MS:
 		_bt_last_miss_log_ms = now
-		print("BTSHOP focus-miss p", player_index, " ", focus_dict)
+		var offers := []
+		for shop_item in _bt_shop_item_nodes(player_index):
+			offers.push_back(shop_item.item_data.my_id)
+		print("BTSHOP focus-miss p", player_index, " ", focus_dict, " offers here=", offers)
 
 	if steam_connection.is_host():
-		# The named control is missing on the host, so the sender's view has diverged.
 		if not waiting_to_start_shop:
-			_bt_serve_resync(player_index)
-	elif now - _bt_last_resync_request_ms >= RESYNC_INTERVAL_MS:
+			_bt_serve_resync(player_index, true)
+		return
+	var own : bool = player_index == steam_connection.get_my_index()
+	if now - _bt_last_resync_request_ms >= RESYNC_INTERVAL_MS:
 		_bt_last_resync_request_ms = now
-		steam_connection.send_message(SteamConnectionScript.MessageType.MESSAGE_TYPE_SHOP_RESYNC_REQUEST, {}, 0)
+		steam_connection.send_message(SteamConnectionScript.MessageType.MESSAGE_TYPE_SHOP_RESYNC_REQUEST, {"OWN": own}, 0)
 
 
-# Every frame: when the local player's cursor lands somewhere new, tell the others. Focus
-# handlers already send on most moves, but some moves never reach them (reroll and GO have no
-# focus signal; the game's deferred refocus after a buy lands after the state was sent).
+# Every frame: when the local player's cursor lands somewhere new, tell the others. This is the
+# only sender of the local cursor: it also sees the moves no focus signal reports (reroll and GO,
+# the game's deferred refocus after a buy).
 func _check_for_focus_change() -> void:
 	if waiting_to_start_shop:
 		return
@@ -1111,7 +1119,7 @@ func _check_for_focus_change() -> void:
 	if focus_key == _bt_last_sent_focus:
 		return
 	_bt_last_sent_focus = focus_key
-	steam_connection.shop_focus_inventory_element(focus_dict)
+	steam_connection.send_shop_focus(focus_dict)
 
 
 func _client_shop_reroll(player_index : int) -> void:
