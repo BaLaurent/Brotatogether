@@ -60,7 +60,7 @@ Double-clique sur le fichier téléchargé, puis :
 
 ### 7. Joue ! 🎉
 
-**Ça ne marche pas ?** Tout le monde doit avoir **le même numéro** dans le nom du fichier (`2.2.1`…).
+**Ça ne marche pas ?** Tout le monde doit avoir **le même numéro** dans le nom du fichier (`2.2.2`…).
 
 ## Install (EN)
 
@@ -117,7 +117,7 @@ Double-click the downloaded file, then:
 
 ### 7. Play! 🎉
 
-**It does not work?** Everyone must have **the same number** in the file name (`2.2.1`…).
+**It does not work?** Everyone must have **the same number** in the file name (`2.2.2`…).
 
 ## Layout
 
