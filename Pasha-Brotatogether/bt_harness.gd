@@ -1105,11 +1105,14 @@ func _pad_test_run(sc, scene):
 	sc.send_message(sc.MessageType.MESSAGE_TYPE_SHOP_RESYNC_REQUEST, {"OWN": true}, 0)
 	yield(get_tree().create_timer(1.5), "timeout")
 	var rebuilt := _own_shop_updates > n
-	var popup_after: bool = popup.visible
+	# The weapon menu is the popup with its buttons up (_focused) and the dim behind it; a visible
+	# popup alone can be the info card of the offer the cursor sits on.
+	var popup_after: bool = popup.visible and popup._focused
+	var dim_after: bool = scene._get_coop_player_container(me)._popup_dim_screen.visible
 	var cursor := _pad_desc(scene)
 	moved = yield(_pad_moves(scene), "completed")
 	var ok_a: bool = open and rebuilt and cursor != "null" and moved
-	print("BTPAD A open=%s rebuilt=%s popup_after=%s cursor=%s moved=%s ok=%s" % [str(open), str(rebuilt), str(popup_after), cursor, str(moved), str(ok_a)])
+	print("BTPAD A open=%s rebuilt=%s popup_after=%s dim_after=%s cursor=%s moved=%s ok=%s" % [str(open), str(rebuilt), str(popup_after), str(dim_after), cursor, str(moved), str(ok_a)])
 	_pad_cleanup(scene)
 
 	# B: combine through the popup with the pad (bug 2). `first` is the cursor right after the
