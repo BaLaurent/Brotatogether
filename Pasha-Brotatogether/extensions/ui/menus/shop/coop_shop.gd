@@ -57,6 +57,10 @@ var is_self_call = false
 
 var player_in_scene = [true, false, false, false]
 var waiting_to_start_shop = false
+# BTSHOPREADY / BTSHOPSTATUS: ms from this shop's _ready until it opened (client: the host's
+# first shop packet; host: every member's STATUS reporting the shop scene). GO and every other
+# press are ignored on a client until then.
+var _bt_shop_enter_ms := 0
 
 var _bt_last_sent_focus := ""
 # Player index -> the last cursor that player sent us. A rebuild of its panel from the host's
@@ -81,6 +85,7 @@ func _ready():
 
 	if in_multiplayer_game:
 		print("BTSHOP enter wave=%d idx=%d" % [RunData.current_wave, steam_connection.get_my_index()])
+		_bt_shop_enter_ms = OS.get_ticks_msec()
 		steam_connection.connect("net_message", self, "_on_net_message")
 		waiting_to_start_shop = true
 		# Initial affordability tint (reroll button opened dark from stale local gold).
@@ -136,6 +141,7 @@ func _process(_delta):
 						break
 				if all_players_entered:
 					waiting_to_start_shop = false
+					print("BTSHOPREADY wave=%d idx=0 ms=%d" % [RunData.current_wave, OS.get_ticks_msec() - _bt_shop_enter_ms])
 
 					# Initial shop state, all players can break focus
 					send_shop_state([0,1,2,3])
@@ -147,6 +153,7 @@ func _client_status_received(client_data : Dictionary, player_index : int) -> vo
 	if waiting_to_start_shop:
 		if client_data["CURRENT_SCENE"] == get_tree().current_scene.name:
 			player_in_scene[player_index] = true
+		print("BTSHOPSTATUS wave=%d p%d ms=%d scene=%s" % [RunData.current_wave, player_index, OS.get_ticks_msec() - _bt_shop_enter_ms, client_data["CURRENT_SCENE"]])
 
 
 func _on_net_message(message_type : int, data : Dictionary, sender_index : int) -> void:
@@ -655,6 +662,8 @@ func _update_shop(shop_dictionary : Dictionary) -> void:
 				print("BTSTATS stored p%d n=%d max_hp=%d armor=%d luck=%d" % [player_index, remote_stats.size(), Utils.get_stat(Keys.generate_hash("stat_max_hp"), player_index), Utils.get_stat(Keys.generate_hash("stat_armor"), player_index), Utils.get_stat(Keys.generate_hash("stat_luck"), player_index)])
 			_update_stats(player_index)
 
+		if waiting_to_start_shop:
+			print("BTSHOPREADY wave=%d idx=%d ms=%d" % [RunData.current_wave, steam_connection.get_my_index(), OS.get_ticks_msec() - _bt_shop_enter_ms])
 		waiting_to_start_shop = false
 
 
