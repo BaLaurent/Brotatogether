@@ -52,11 +52,6 @@ func _bt_refresh_affordability_all() -> void:
 
 var in_multiplayer_game = false
 
-# True while a REMOTE player's focus is being applied to its emulator, so the focus signal that
-# fires synchronously is not echoed back to the network. Only _bt_move_focus / _bt_clear_focus
-# set it, and they always reset it right after the guarded call.
-var is_self_call = false
-
 var player_in_scene = [true, false, false, false]
 var waiting_to_start_shop = false
 # BTSHOPREADY / BTSHOPSTATUS: ms from this shop's _ready until it opened (client: the host's
@@ -70,10 +65,6 @@ var _bt_last_sent_focus := ""
 # state puts it back: the host's view of another player's cursor lags (and is empty while the
 # host rebuilds that player's panel), the player's own message does not.
 var _bt_remote_focus := {}
-
-# Force clients to update their focus, this syncs up focus after inventory
-# changes (buys, discards, etc) and prevents the client focus from disappearing
-var pending_force_focus = []
 
 var _bt_last_resync_request_ms := -RESYNC_INTERVAL_MS
 var _bt_last_miss_log_ms := -RESYNC_INTERVAL_MS
@@ -115,7 +106,6 @@ func _ready():
 		steam_connection.connect("client_shop_unlock_item", self, "_client_shop_unlock_item")
 		steam_connection.connect("shop_focus_received", self, "_on_shop_focus_received")
 		steam_connection.connect("client_shop_requested", self, "send_shop_state")
-		steam_connection.connect("close_popup", self, "_remote_close_client_popup")
 		steam_connection.connect("receive_leave_shop", self, "_receive_leave_shop")
 		steam_connection.connect("player_left_run", self, "_on_player_left_run")
 
@@ -189,20 +179,11 @@ func _bt_serve_resync(player_index : int, own : bool) -> void:
 
 
 func _on_shop_item_focused(shop_item: ShopItem, player_index : int) -> void:
+	if in_multiplayer_game and waiting_to_start_shop and player_index != steam_connection.get_my_index():
+		return
+	._on_shop_item_focused(shop_item, player_index)
 	if in_multiplayer_game:
-		var is_me = player_index == steam_connection.get_my_index()
-		if waiting_to_start_shop and not is_me:
-			return
-		._on_shop_item_focused(shop_item, player_index)
 		_bt_hide_offpage_popup(player_index)   # the popup manager just displayed it
-		if not is_self_call and steam_connection.is_host() and not pending_force_focus.empty():
-			# The game's own refocus after a buy / reroll / lock the host ran for a player: send
-			# that player's panel again, cursor included (CHANGED_PLAYERS), so it follows.
-			var players_to_force = pending_force_focus.duplicate()
-			pending_force_focus.clear()
-			steam_connection.request_shop_update(players_to_force)
-	else:
-		._on_shop_item_focused(shop_item, player_index)
 
 
 # Until the host's first shop packet lands, a client's panels are empty and _reroll_price is
@@ -219,8 +200,10 @@ func _on_item_discard_button_pressed(weapon_data: WeaponData, player_index: int)
 	if in_multiplayer_game:
 		if steam_connection.is_host():
 			._on_item_discard_button_pressed(weapon_data, player_index)
-			pending_force_focus.push_back(player_index)
-		steam_connection.shop_weapon_discard(_string_for_weapon(weapon_data), player_index)
+			_bt_send_after_refocus(player_index)
+		else:
+			steam_connection.shop_weapon_discard(_string_for_weapon(weapon_data))
+			_bt_close_own_popup()
 	else:
 		._on_item_discard_button_pressed(weapon_data, player_index)
 
@@ -233,14 +216,9 @@ func _client_shop_discard_weapon(weapon_string : String, player_index : int) -> 
 	var weapon_to_discard = _weapon_for_string(weapon_string, player_index)
 	if weapon_to_discard == null:
 		print("WARNING - shop discard for unresolvable weapon ", weapon_string, " p", player_index, "; dropping")
-		steam_connection.request_close_client_shop_popup(player_index)
 		return
 	_on_item_discard_button_pressed(weapon_to_discard, player_index)
-	steam_connection.request_close_client_shop_popup(player_index)
 
-
-func _remote_close_client_popup() -> void:
-	_get_coop_player_container(steam_connection.get_my_index()).item_popup.cancel()
 
 
 func _on_GoButton_pressed(player_index: int) -> void:
@@ -314,6 +292,9 @@ func _bt_leave_if_everyone_ready() -> bool:
 	for i in RunData.get_player_count():
 		if not _player_pressed_go_button[i] and not steam_connection.left_players.has(i):
 			return false
+	# A buy or reroll from this frame has not gone out yet, and the clients' RunData (which drives
+	# their own player in the next wave) needs it.
+	_bt_flush_post_action_state()
 	RunData.current_wave += 1
 	steam_connection.leave_shop()
 	var _error = get_tree().change_scene(MenuData.game_scene)
@@ -326,8 +307,9 @@ func on_shop_item_bought(shop_item: ShopItem, player_index: int) -> void:
 	if in_multiplayer_game:
 		if steam_connection.is_host():
 			.on_shop_item_bought(shop_item, player_index)
-			pending_force_focus.push_back(player_index)
-		steam_connection.shop_buy_item(_string_for_shop_item(shop_item), player_index, shop_item.item_data.is_meca, shop_item.effect_choice_selected)
+			_bt_send_after_refocus(player_index)
+		else:
+			steam_connection.shop_buy_item(_string_for_shop_item(shop_item), shop_item.item_data.is_meca, shop_item.effect_choice_selected)
 	else:
 		.on_shop_item_bought(shop_item, player_index)
 
@@ -356,8 +338,9 @@ func on_shop_item_dismantled(shop_item: ShopItem, player_index: int) -> void:
 	if in_multiplayer_game:
 		if steam_connection.is_host():
 			.on_shop_item_dismantled(shop_item, player_index)
-			pending_force_focus.push_back(player_index)
-		steam_connection.shop_dismantle_item(_string_for_shop_item(shop_item), shop_item.item_data.is_meca, player_index)
+			_bt_send_after_refocus(player_index)
+		else:
+			steam_connection.shop_dismantle_item(_string_for_shop_item(shop_item), shop_item.item_data.is_meca)
 	else:
 		.on_shop_item_dismantled(shop_item, player_index)
 
@@ -378,15 +361,14 @@ func _on_item_meca_upgrade_selected(weapon_data: WeaponData, upgraded_weapon: We
 		return
 	if steam_connection.is_host():
 		._on_item_meca_upgrade_selected(weapon_data, upgraded_weapon, player_index)
-		pending_force_focus.push_back(player_index)
-		steam_connection.shop_meca_upgrade(-1, {}, player_index)
+		_bt_send_after_refocus(player_index)
 		return
-	_popup_manager.reset_focus(player_index)
 	var weapons = _get_gear_container(player_index).weapons_container._elements.get_children()
 	for weapon_index in weapons.size():
 		if weapons[weapon_index].item == weapon_data:
-			steam_connection.shop_meca_upgrade(weapon_index, upgraded_weapon.serialize(), player_index)
-			return
+			steam_connection.shop_meca_upgrade(weapon_index, upgraded_weapon.serialize())
+			break
+	_bt_close_own_popup()
 
 
 func _client_shop_meca_upgrade(weapon_index : int, upgraded_weapon_dict : Dictionary, player_index : int) -> void:
@@ -397,7 +379,6 @@ func _client_shop_meca_upgrade(weapon_index : int, upgraded_weapon_dict : Dictio
 	if upgraded == null:
 		return
 	_on_item_meca_upgrade_selected(weapons[weapon_index].item, upgraded, player_index)
-	steam_connection.request_close_client_shop_popup(player_index)
 
 
 func _on_item_combine_button_pressed(weapon_data: WeaponData, player_index: int)->void :
@@ -405,9 +386,11 @@ func _on_item_combine_button_pressed(weapon_data: WeaponData, player_index: int)
 		return
 	if in_multiplayer_game:
 		if steam_connection.is_host():
-			pending_force_focus.push_back(player_index)
 			._on_item_combine_button_pressed(weapon_data, player_index)
-		steam_connection.shop_combine_weapon(_string_for_weapon(weapon_data), false, player_index)
+			_bt_send_after_refocus(player_index)
+		else:
+			steam_connection.shop_combine_weapon(_string_for_weapon(weapon_data), false)
+			_bt_close_own_popup()
 	else:
 		._on_item_combine_button_pressed(weapon_data, player_index)
 
@@ -419,10 +402,8 @@ func _client_shop_combine_weapon(weapon_string : String, _is_upgrade: bool, play
 	var weapon_to_combine = _weapon_for_string(weapon_string, player_index)
 	if weapon_to_combine == null:
 		print("WARNING - shop combine for unresolvable weapon ", weapon_string, " p", player_index, "; dropping")
-		steam_connection.request_close_client_shop_popup(player_index)
 		return
 	_on_item_combine_button_pressed(weapon_to_combine, player_index)
-	steam_connection.request_close_client_shop_popup(player_index)
 
 
 func _client_shop_lock_item(item_string : String, _wave_value: int, player_index: int) -> void:
@@ -527,6 +508,8 @@ func send_shop_state(changed_shop_player_indeces : Array = []) -> void:
 		player_dict["REROLL_PRICE"] = _reroll_price[player_index]
 		player_dict["REROLL_DICSOUNT"] = _reroll_discount[player_index]
 		player_dict["HAS_BONUS_FREE_REROLL"] = _has_bonus_free_reroll[player_index]
+		# The host counts the free rerolls left (Dangerous Bunny...).
+		player_dict["FREE_REROLLS"] = _free_rerolls[player_index]
 
 
 		players_array.push_back(player_dict)
@@ -536,6 +519,33 @@ func send_shop_state(changed_shop_player_indeces : Array = []) -> void:
 
 #	print_debug("sending shop state with dict ", result_dict)
 	steam_connection.send_shop_update(result_dict)
+
+
+# Host: the shop state after an action the host ran for a player (its own or a client's) goes out
+# once, after the game's own refocus of that player's cursor has landed (Utils.focus_player_control
+# assigns deferred), with the player in CHANGED_PLAYERS so its cursor follows. Actions of one frame
+# share one broadcast. Armed through call_deferred so the next idle_frame comes after the
+# deferred calls the action queued, whether it ran from input or from a network message.
+var _bt_post_action_players := []
+
+func _bt_send_after_refocus(player_index : int) -> void:
+	if not _bt_post_action_players.has(player_index):
+		_bt_post_action_players.push_back(player_index)
+	if _bt_post_action_players.size() == 1:
+		call_deferred("_bt_arm_post_action_flush")
+
+
+func _bt_arm_post_action_flush() -> void:
+	if not get_tree().is_connected("idle_frame", self, "_bt_flush_post_action_state"):
+		var _e = get_tree().connect("idle_frame", self, "_bt_flush_post_action_state", [], Object.CONNECT_ONESHOT)
+
+
+func _bt_flush_post_action_state() -> void:
+	if _bt_post_action_players.empty():
+		return
+	var players := _bt_post_action_players
+	_bt_post_action_players = []
+	send_shop_state(players)
 
 
 func _update_shop(shop_dictionary : Dictionary) -> void:
@@ -570,6 +580,8 @@ func _update_shop(shop_dictionary : Dictionary) -> void:
 				_bt_last_sent_focus = ""
 			continue
 
+		if is_me:
+			_bt_close_own_popup()
 		Utils.get_focus_emulator(player_index)._clear_focused_control()
 		_shop_items[player_index].clear()
 		Utils.reset_stat_cache(player_index)
@@ -633,6 +645,9 @@ func _update_shop(shop_dictionary : Dictionary) -> void:
 		_reroll_price[player_index] = player_dict["REROLL_PRICE"]
 		_reroll_discount[player_index] = player_dict["REROLL_DICSOUNT"]
 		_has_bonus_free_reroll[player_index] = player_dict["HAS_BONUS_FREE_REROLL"]
+		# The host counts the free rerolls left. A client's own count, read from its effects when
+		# the shop opened, never went down, and set_reroll_button_price shows 0 while it is above 0.
+		_free_rerolls[player_index] = player_dict["FREE_REROLLS"]
 		set_reroll_button_price(player_index)
 
 		var locked_items : Array = player_dict["LOCKED_ITEMS"]
@@ -1099,12 +1114,17 @@ func _focus_dictionary_for_player(player_index : int) -> Dictionary:
 	return _bt_focus_dict_for_control(Utils.get_focus_emulator(player_index).focused_control, player_index)
 
 
-# Applies a focus dictionary to a player's emulator. An empty dictionary clears the highlight. A
-# control this side cannot find yet is retried once next frame (containers are rebuilt in the
-# same frame the dictionary arrives); a second miss asks the host for a fresh shop state.
+# Applies a focus dictionary to a player's emulator. An empty dictionary clears the highlight, except
+# on the local player's own panel, which never ends without a cursor. A control this side cannot
+# find yet is retried once next frame (containers are rebuilt in the same frame the dictionary
+# arrives); a second miss asks the host for a fresh shop state.
 func _set_client_focus_for_player(focus_dict : Dictionary, player_index : int, retry : bool = true) -> void:
+	var is_me : bool = player_index == steam_connection.get_my_index()
 	if focus_dict.empty():
-		_bt_clear_focus(player_index)
+		if is_me:
+			_bt_focus_own_default()
+		else:
+			_bt_clear_focus(player_index)
 		return
 
 	var focus_control = _focus_inventory_item_for_dictionary(focus_dict, player_index)
@@ -1114,27 +1134,44 @@ func _set_client_focus_for_player(focus_dict : Dictionary, player_index : int, r
 		call_deferred("_set_client_focus_for_player", focus_dict, player_index, false)
 	else:
 		_bt_report_focus_miss(focus_dict, player_index)
+		if is_me:
+			_bt_focus_own_default()
 
 
-# The flag is raised only around the assignment: the focus signal fires inside it, and a
-# control that is already focused fires nothing, so it must never outlive the call.
+# The local player's cursor must always be on something: FocusEmulator ignores every move while it
+# has none, which left a gamepad dead until the mouse hovered a control. Vanilla's own fallback:
+# an offer, else reroll, else GO (base_shop _get_default_focus_control).
+func _bt_focus_own_default() -> void:
+	var me : int = steam_connection.get_my_index()
+	_bt_move_focus(_get_default_focus_control(me), me)
+
+
+# A client only sends its combine / recycle / meca upgrade, so the part of those vanilla handlers
+# that ends the popup on the machine that acts (base_shop reset_focus, coop_shop dim) never ran:
+# do it here, and bring a cursor left inside the now hidden popup back to the panel. Also run
+# before the host rebuilds this player's panel, since an open popup then points at a replaced weapon.
+func _bt_close_own_popup() -> void:
+	var me : int = steam_connection.get_my_index()
+	var cont = _get_coop_player_container(me)
+	_popup_manager.reset_focus(me)
+	cont.on_hide_focused_inventory_popup()
+	var focused = Utils.get_focus_emulator(me).focused_control
+	if focused == null or not is_instance_valid(focused) or cont.item_popup.is_a_parent_of(focused):
+		_bt_focus_own_default()
+
+
 func _bt_move_focus(control : Control, player_index : int) -> void:
 	var emulator = Utils.get_focus_emulator(player_index)
-	is_self_call = true
 	if player_index == steam_connection.get_my_index():
 		emulator.focused_control = control
 	else:
 		emulator.bt_set_remote_focus(control)
-	is_self_call = false
 
 
 func _bt_clear_focus(player_index : int) -> void:
 	var emulator = Utils.get_focus_emulator(player_index)
-	if emulator.focused_control == null:
-		return
-	is_self_call = true
-	emulator.focused_control = null
-	is_self_call = false
+	if emulator.focused_control != null:
+		emulator.focused_control = null
 
 
 # A focus dictionary names a control this side does not have. The host asks the sender's panel to
@@ -1186,7 +1223,9 @@ func _on_RerollButton_pressed(player_index: int)->void :
 	if in_multiplayer_game:
 		if steam_connection.is_host():
 			._on_RerollButton_pressed(player_index)
-		steam_connection.shop_reroll(player_index)
+			_bt_send_after_refocus(player_index)
+		else:
+			steam_connection.shop_reroll()
 	else:
 		._on_RerollButton_pressed( player_index)
 

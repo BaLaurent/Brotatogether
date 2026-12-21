@@ -46,6 +46,21 @@ var _mouse_test := false     # --bt-mouse-test: click / hover own and other pane
 var _shop_hold := 0.0        # --bt-shop-hold=<s>: wait this long in each co-op shop before GO
 var _shop_buy := false       # --bt-shop-buy: buy the cheapest offer and reroll in each co-op shop
 var _hover_storm := false    # --bt-hover-storm: in each co-op shop hold, sweep the local cursor across own panel every 100 ms
+# --bt-pad-test (client only, first co-op shop): drives the local cursor with injected gamepad
+# events through a weapon popup: rebuild while the popup is open, combine, recycle. BTPAD lines.
+var _pad_test := false
+var _pad_done := false
+var _pad_use_actions := false   # injected joypad events did not move the cursor: send actions
+var _own_shop_updates := 0      # host shop packets that rebuilt this player's own panel
+# --bt-reroll-test (client only, first co-op shop of wave 2+): presses reroll twice and checks the
+# gold paid against the price the reroll button showed. BTREROLL lines.
+var _reroll_test := false
+var _reroll_done := false
+# --bt-end-action=<restart|newrun|exit>[:<delay_s>]: on the end-run screen, press that button
+# after the delay. The screen's state is printed once either way.
+var _end_action := ""
+var _end_action_delay := 0.0
+var _end_action_done := false
 var _double_press := false   # --bt-double-press: press every post-wave choice twice, 250 ms apart (an impatient click)
 var _evil_mobs := false      # --bt-evil-mobs: HOST spawns EvilMobs (debug group) and evolves each one a heartbeat later
 var _evil_mob_seen := {}     # host: network ids of the EvilMobs seen at the previous heartbeat
@@ -206,6 +221,14 @@ func _ready() -> void:
 			_double_press = true
 		elif a == "--bt-mouse-test":
 			_mouse_test = true
+		elif a == "--bt-pad-test":
+			_pad_test = true
+		elif a == "--bt-reroll-test":
+			_reroll_test = true
+		elif a.begins_with("--bt-end-action="):
+			var ea = a.substr(len("--bt-end-action=")).split(":")
+			_end_action = ea[0]
+			_end_action_delay = float(ea[1]) if ea.size() > 1 else 0.0
 		elif a == "--bt-icon-test":
 			_icon_test = true
 		elif a.begins_with("--bt-lock="):
@@ -287,8 +310,8 @@ func _ready() -> void:
 		_bt_trace("BTCOMBINE armed spec=%s fake_peer=%s binary_is_debug=%s" % [
 			_combine_spec, str(_fake_peer), str(OS.is_debug_build())])
 	if _autoplay and not _mortal:
-		# Soak runs are unattended: nobody dodges, so players die by wave 1-3 and the host's
-		# run-lost path tears the lobby down (leave_game_lobby). Make players invulnerable
+		# Soak runs are unattended: nobody dodges, so players die by wave 1-3 and the run
+		# ends. Make players invulnerable
 		# (DebugService -> RunData.reset copies it -> player disables its hurtbox). Only set
 		# when the harness is armed with --bt-autoplay; --bt-mortal opts back into real
 		# deaths (bot runs where the AI actually dodges, death/revive propagation tests).
@@ -663,6 +686,8 @@ func _autoplay_tick(sc) -> void:
 		# Solo shop root is "Shop"; the co-op shop scene (what a multiplayer run actually
 		# loads between waves) is rooted "CoopShop".
 		_ap_shop(sc, scene)
+	elif sname == "CoopEndRun":
+		_ap_end_run(sc, scene)
 
 
 func _ap_select(sc, scene, kind) -> void:
@@ -826,6 +851,20 @@ func _ap_shop(sc, scene) -> void:
 	if _combine_spec != "" and not _combine_done.has(scene.get_instance_id()):
 		print("BTHARNESS autoplay shop: combine test owns GO, harness skipping")
 		return
+	if _pad_test and not sc.is_host() and not _pad_done:
+		_pad_done = true
+		var st = _pad_test_run(sc, scene)
+		if st is GDScriptFunctionState:
+			yield(st, "completed")
+		if _scene_gone(scene):
+			return
+	if _reroll_test and not sc.is_host() and not _reroll_done and RunData.current_wave >= 2:
+		_reroll_done = true
+		var st = _reroll_test_run(sc, scene)
+		if st is GDScriptFunctionState:
+			yield(st, "completed")
+		if _scene_gone(scene):
+			return
 	if _local_idx < pc and scene.has_method("_on_GoButton_pressed"):
 		if _shop_buy:
 			_shop_buy_and_reroll(scene)
@@ -916,6 +955,252 @@ func _hover_storm_run(scene, duration: float) -> void:
 		Utils.focus_player_control(targets[moves % targets.size()], _local_idx)
 		moves += 1
 	print("BTHARNESS hover storm done: %d moves (player %d)" % [moves, _local_idx])
+
+
+# --- --bt-pad-test / --bt-reroll-test: the client's own cursor and reroll price in the shop ------
+
+func _scene_gone(scene) -> bool:
+	return not is_instance_valid(scene) or scene != get_tree().current_scene
+
+
+func _on_own_shop_update(data) -> void:
+	if data is Dictionary and data.get("CHANGED_PLAYERS", []).has(_local_idx):
+		_own_shop_updates += 1
+
+
+# One gamepad button edge, as a real pad sends it. With _pad_use_actions, the device action the
+# focus emulator listens to instead (ui_up_<its device>...).
+func _pad_send(button: int, pressed: bool) -> void:
+	if _pad_use_actions:
+		var names = {JOY_DPAD_UP: "ui_up", JOY_DPAD_DOWN: "ui_down", JOY_DPAD_LEFT: "ui_left",
+			JOY_DPAD_RIGHT: "ui_right", JOY_XBOX_A: "ui_accept", JOY_XBOX_B: "ui_cancel"}
+		var ev := InputEventAction.new()
+		ev.action = "%s_%d" % [names[button], Utils.get_focus_emulator(_local_idx)._device]
+		ev.pressed = pressed
+		ev.strength = 1.0 if pressed else 0.0
+		Input.parse_input_event(ev)
+		return
+	var jb := InputEventJoypadButton.new()
+	jb.device = 0
+	jb.button_index = button
+	jb.pressed = pressed
+	jb.pressure = 1.0 if pressed else 0.0
+	Input.parse_input_event(jb)
+
+
+func _pad_press(button: int, hold_s := 0.05):
+	_pad_send(button, true)
+	yield(get_tree().create_timer(hold_s), "timeout")
+	_pad_send(button, false)
+	yield(get_tree().create_timer(0.25), "timeout")
+
+
+# Where the local cursor is: "null", a popup button, a focus dictionary or a control name.
+func _pad_desc(scene) -> String:
+	var fc = Utils.get_focus_emulator(_local_idx).focused_control
+	if fc == null or not is_instance_valid(fc):
+		return "null"
+	if scene._get_coop_player_container(_local_idx).item_popup.is_a_parent_of(fc):
+		return "popup:%s%s" % [fc.name, "" if fc.is_visible_in_tree() else "(hidden)"]
+	var fd = scene._focus_dictionary_for_player(_local_idx)
+	if not fd.empty():
+		return to_json(fd)
+	return str(fc.name)
+
+
+# Does the D-pad move the local cursor? Down, else up.
+func _pad_moves(scene):
+	var before := _pad_desc(scene)
+	yield(_pad_press(JOY_DPAD_DOWN), "completed")
+	var now := _pad_desc(scene)
+	if now != before and now != "null":
+		return true
+	yield(_pad_press(JOY_DPAD_UP), "completed")
+	now = _pad_desc(scene)
+	return now != before and now != "null"
+
+
+# Test hygiene between steps: end any popup the previous step left.
+func _pad_cleanup(scene) -> void:
+	scene._popup_manager.reset_focus(_local_idx)
+	scene._get_coop_player_container(_local_idx).on_hide_focused_inventory_popup()
+
+
+func _pad_weapon_elements(scene) -> Array:
+	var out := []
+	for el in scene._get_gear_container(_local_idx).weapons_container._elements.get_children():
+		if is_instance_valid(el) and not el.is_queued_for_deletion():
+			out.push_back(el)
+	return out
+
+
+func _pad_combinable(scene):
+	for el in _pad_weapon_elements(scene):
+		if el.item != null and RunData.can_combine(el.item, _local_idx):
+			return el
+	return null
+
+
+func _pad_focus(control):
+	if control != null:
+		Utils.focus_player_control(control, _local_idx)
+	yield(get_tree(), "idle_frame")
+	yield(get_tree(), "idle_frame")
+
+
+# Up the open popup until the cursor sits on `target` (at most 4 presses).
+func _pad_up_to(scene, target, path: Array):
+	var emu = Utils.get_focus_emulator(_local_idx)
+	for _i in 4:
+		if emu.focused_control == target:
+			break
+		yield(_pad_press(JOY_DPAD_UP), "completed")
+		path.push_back(_pad_desc(scene))
+	return emu.focused_control == target
+
+
+# The local cursor a few frames after the first rebuild of the own panel past `n` (3 s at most).
+func _pad_after_rebuild(scene, n: int):
+	var t0 := OS.get_ticks_msec()
+	while _own_shop_updates <= n and OS.get_ticks_msec() - t0 < 3000:
+		yield(get_tree(), "idle_frame")
+	for _i in 3:
+		yield(get_tree(), "idle_frame")
+	return _pad_desc(scene) if _own_shop_updates > n else "norebuild"
+
+
+func _pad_test_run(sc, scene):
+	var me := _local_idx
+	var waited := 0.0
+	while scene._bt_client_shop_not_ready() and waited < 15.0:
+		yield(get_tree().create_timer(0.25), "timeout")
+		waited += 0.25
+	waited = 0.0
+	while _pad_combinable(scene) == null and waited < 15.0:
+		yield(get_tree().create_timer(0.25), "timeout")
+		waited += 0.25
+	if _pad_combinable(scene) == null:
+		print("BTPAD skip: no combinable pair")
+		return
+	var emu = Utils.get_focus_emulator(me)
+	var popup = scene._get_coop_player_container(me).item_popup
+	# Sanity: does injected input reach the focus emulator at all?
+	yield(_pad_focus(_pad_combinable(scene)), "completed")
+	var moved = yield(_pad_moves(scene), "completed")
+	if not moved:
+		_pad_use_actions = true
+		yield(_pad_focus(_pad_combinable(scene)), "completed")
+		moved = yield(_pad_moves(scene), "completed")
+	print("BTPAD sanity idx=%d device=%d injection=%s moved=%s" % [me, emu._device, "action" if _pad_use_actions else "joypad", str(moved)])
+	if not moved:
+		print("BTPAD abort: injected input does not reach the FocusEmulator")
+		return
+	var rebuilds0 := _own_shop_updates
+
+	# A: the host rebuilds this panel while the weapon popup is open (bug 4's mechanism).
+	yield(_pad_focus(_pad_combinable(scene)), "completed")
+	yield(_pad_press(JOY_XBOX_A), "completed")
+	var open: bool = popup.visible and popup._focused and emu.focused_control == popup._cancel_button
+	var n := _own_shop_updates
+	sc.send_message(sc.MessageType.MESSAGE_TYPE_SHOP_RESYNC_REQUEST, {"OWN": true}, 0)
+	yield(get_tree().create_timer(1.5), "timeout")
+	var rebuilt := _own_shop_updates > n
+	var popup_after: bool = popup.visible
+	var cursor := _pad_desc(scene)
+	moved = yield(_pad_moves(scene), "completed")
+	var ok_a: bool = open and rebuilt and cursor != "null" and moved
+	print("BTPAD A open=%s rebuilt=%s popup_after=%s cursor=%s moved=%s ok=%s" % [str(open), str(rebuilt), str(popup_after), cursor, str(moved), str(ok_a)])
+	_pad_cleanup(scene)
+
+	# B: combine through the popup with the pad (bug 2). `first` is the cursor right after the
+	# host's answer to the combine: a later rebuild (the host's own cursor moves) can put it back
+	# by chance, which is not what a player sees when the host sits still.
+	yield(_pad_focus(_pad_combinable(scene)), "completed")
+	yield(_pad_press(JOY_XBOX_A), "completed")
+	var path := []
+	var reached = yield(_pad_up_to(scene, popup._combine_button, path), "completed")
+	var first := "none"
+	if reached:
+		n = _own_shop_updates
+		_pad_send(JOY_XBOX_A, true)   # watch from the press on: the answer can land within the hold
+		first = yield(_pad_after_rebuild(scene, n), "completed")
+		_pad_send(JOY_XBOX_A, false)
+	yield(get_tree().create_timer(1.5), "timeout")
+	var after := _pad_desc(scene)
+	moved = yield(_pad_moves(scene), "completed")
+	var ok_b: bool = reached and first != "null" and after != "null" and moved
+	print("BTPAD B reached_combine=%s path=%s first=%s after=%s moved=%s ok=%s" % [str(reached), str(path), first, after, str(moved), str(ok_b)])
+	_pad_cleanup(scene)
+
+	# C: recycle the last weapon through the popup with the pad (bug 4's surface).
+	var before := RunData.get_player_weapons(me).size()
+	var els := _pad_weapon_elements(scene)
+	yield(_pad_focus(els[els.size() - 1] if not els.empty() else null), "completed")
+	yield(_pad_press(JOY_XBOX_A), "completed")
+	path = []
+	reached = yield(_pad_up_to(scene, popup._discard_button, path), "completed")
+	if reached:
+		yield(_pad_press(JOY_XBOX_A, 1.2), "completed")   # held: covers the hold-to-recycle setting
+	yield(get_tree().create_timer(1.5), "timeout")
+	var after_count := RunData.get_player_weapons(me).size()
+	after = _pad_desc(scene)
+	moved = yield(_pad_moves(scene), "completed")
+	var ok_c: bool = reached and after_count == before - 1 and after != "null" and moved
+	print("BTPAD C reached_discard=%s path=%s weapons=%d->%d after=%s moved=%s ok=%s" % [str(reached), str(path), before, after_count, after, str(moved), str(ok_c)])
+	print("BTPAD done own_rebuilds=%d ok=%s" % [_own_shop_updates - rebuilds0, str(ok_a and ok_b and ok_c)])
+
+
+# The integer after the last "-" of the reroll button's label ("REROLL - 3"). ButtonWithIcon
+# draws its own Label; the Button's `text` stays empty.
+func _reroll_shown(scene) -> int:
+	var parts = str(scene._get_reroll_button(_local_idx)._label.text).split("-")
+	return int(parts[parts.size() - 1].strip_edges())
+
+
+func _reroll_test_run(_sc, scene):
+	var me := _local_idx
+	var waited := 0.0
+	while scene._bt_client_shop_not_ready() and waited < 15.0:
+		yield(get_tree().create_timer(0.25), "timeout")
+		waited += 0.25
+	var all_ok := true
+	for step in 3:
+		var shown := _reroll_shown(scene)
+		var gold: int = RunData.get_player_gold(me)
+		print("BTREROLL wave=%d idx=%d step=%d free=%d price=%d shown=%d gold=%d" % [RunData.current_wave, me, step, scene._free_rerolls[me], scene._reroll_price[me], shown, gold])
+		if step == 2:
+			break
+		var n := _own_shop_updates
+		scene._on_RerollButton_pressed(me)
+		waited = 0.0
+		while _own_shop_updates <= n and waited < 3.0:
+			yield(get_tree().create_timer(0.1), "timeout")
+			waited += 0.1
+		yield(get_tree(), "idle_frame")
+		yield(get_tree(), "idle_frame")
+		var paid: int = gold - RunData.get_player_gold(me)
+		all_ok = all_ok and paid == shown
+		print("BTREROLL step=%d paid=%d shown=%d ok=%s" % [step, paid, shown, str(paid == shown)])
+	print("BTREROLL done ok=%s" % str(all_ok))
+
+
+# --bt-end-action: the end-run screen's state, then the chosen button after the delay.
+func _ap_end_run(sc, scene) -> void:
+	print("BTHARNESS end-run screen host=%s in_room=%s restart_disabled=%s newrun_disabled=%s" % [
+		str(sc.is_host()), str(sc.game_lobby_id > 0), str(scene._restart_button.disabled), str(scene._new_run_button.disabled)])
+	if _end_action == "" or _end_action_done:
+		return
+	_end_action_done = true
+	yield(get_tree().create_timer(_end_action_delay), "timeout")
+	if _scene_gone(scene):
+		return
+	print("BTHARNESS end-run: %s" % _end_action)
+	if _end_action == "restart":
+		scene._on_RestartButton_pressed()
+	elif _end_action == "newrun":
+		scene._on_NewRunButton_pressed()
+	elif _end_action == "exit":
+		scene._on_ExitButton_pressed()
 
 
 # Every peer prints the same lines at the end of the hold; they must all agree.
@@ -1080,6 +1365,8 @@ func _connect_traces(sc) -> void:
 		var _e2 = sc.connect("net_message", self, "_trace_net")
 	if not sc.is_connected("lobby_players_updated", self, "_refresh_local_idx"):
 		var _e3 = sc.connect("lobby_players_updated", self, "_refresh_local_idx", [sc])
+	if (_pad_test or _reroll_test) and not sc.is_connected("shop_lobby_update", self, "_on_own_shop_update"):
+		var _e4 = sc.connect("shop_lobby_update", self, "_on_own_shop_update")
 	_refresh_local_idx(sc)
 	print("BTHARNESS traces connected (local_idx=%d)" % _local_idx)
 

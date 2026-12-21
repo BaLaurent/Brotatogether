@@ -51,6 +51,7 @@ func _init():
 	ModLoaderMod.install_script_extension(ext_dir + "ui/menus/run/character_selection.gd")
 	ModLoaderMod.install_script_extension(ext_dir + "ui/menus/run/difficulty_selection/difficulty_selection.gd")
 	ModLoaderMod.install_script_extension(ext_dir + "ui/menus/run/weapon_selection.gd")
+	ModLoaderMod.install_script_extension(ext_dir + "ui/menus/run/coop_end_run.gd")
 	# coop_shop and shop are installed late (see _install_late_extensions).
 	# No shop_item.gd extension on 1.2: script-extending it gives the ShopItem class two
 	# scripts, and the 1.2 hint scripts typed `shop_item: ShopItem` (coop_ban_shop_hint,

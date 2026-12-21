@@ -14,6 +14,7 @@ enum MessageType {
 
 	MESSAGE_TYPE_SHOP_WEAPON_DISCARD,
 
+	# Unused since 2.3.0 (a client closes its own item popup when it acts); kept so the later ids keep their values.
 	MESSAGE_TYPE_SHOP_CLOSE_POPUP,
 
 	MESSAGE_TYPE_SHOP_BUY_ITEM,
@@ -60,9 +61,8 @@ enum MessageType {
 	MESSAGE_TYPE_ENEMY_STATICS_REQUEST,
 
 	# Host -> clients (reliable): the run is over (every player died, or the last wave
-	# was cleared). Sent from Main.clean_up_room the moment the host decides and BEFORE
-	# the host leaves the lobby, so clients reach the end-run screen instead of being
-	# dumped on the multiplayer menu with "Host left the lobby".
+	# was cleared). Sent from Main.clean_up_room the moment the host decides; clients mirror
+	# the end-run screen and stay in the room.
 	MESSAGE_TYPE_RUN_ENDED,
 	# Host -> one client: leave this lobby (kick / refused join). {REASON}
 	MESSAGE_TYPE_KICKED,
@@ -105,10 +105,16 @@ enum MessageType {
 	# Host -> clients, unreliable (CH_STATE): one-shot cosmetic effects split out of
 	# MAIN_STATE_EVENTS (main.gd FX_KEYS). A lost packet only loses a flash, a number or a sound.
 	MESSAGE_TYPE_FX_EVENTS,
+	# Host -> clients (reliable), end-run screen "Restart": the fresh run in the RESYNC format
+	# {WAVE, RUN_STATE, BAN_MODE}; each client rebuilds it (_resume_run_from) and loads the main scene.
+	MESSAGE_TYPE_RUN_RESTART,
+	# Host -> clients (reliable), end-run screen "New run": back to this room's character selection.
+	# The ROSTER sent just before it reopens the room. {}
+	MESSAGE_TYPE_BACK_TO_LOBBY,
 }
 
-# Client: set by _receive_run_ended so the host's expected room close right after it is
-# not mistaken for a mid-run disconnect (see _on_relay_room_closed). Reset on every join.
+# Client: set by _receive_run_ended. Cleared on join, restart and back-to-lobby. A relay link lost
+# while it is set is not a mid-run drop, so there is nothing to rejoin.
 var run_ended_by_host : bool = false
 
 # Upstream names kept on purpose (27 files use them): since the relay port they hold relay
@@ -370,8 +376,6 @@ signal client_status_received(status_dict, player_index)
 
 signal host_starts_round()
 
-signal close_popup()
-
 signal receive_leave_shop()
 
 signal state_update(state_dict)
@@ -499,7 +503,6 @@ func join_room(server : String, port : int, room : String, player_name : String)
 
 
 var _connecting_room : String = ""
-var _room_serial : int = 0
 
 # --- Mid-run reconnect state (see the "Mid-run reconnect" section at the end of this file) ---
 const REJOIN_TOTAL_MS := 120000        # client: how long it keeps trying (the relay holds the seat 120 s)
@@ -586,15 +589,6 @@ func leave_game_lobby() -> void:
 	relay.close(true)
 
 
-# Host run end: keep the room open briefly so RUN_ENDED reaches every client before the relay
-# tells them the host left. Only leaves the room that was current when this was scheduled.
-func leave_game_lobby_after(seconds : float) -> void:
-	var serial := _room_serial
-	yield(get_tree().create_timer(seconds), "timeout")
-	if game_lobby_id > 0 and _room_serial == serial:
-		leave_game_lobby()
-
-
 # A lobby of one with no relay (harness --bt-solo, the menu's solo-test button): every
 # host-side path runs on one machine. The caller changes to the character selection scene.
 const SOLO_MEMBER_ID := 1000
@@ -653,7 +647,6 @@ func _on_relay_welcomed(my_id : int, host_id : int, token : String, rejoined : b
 	current_room = _connecting_room
 	_last_room = current_room
 	_last_token = token
-	_room_serial += 1
 	run_ended_by_host = false
 	left_players.clear()
 	_kicked_ids.clear()
@@ -745,11 +738,6 @@ func _on_relay_member_left(member_id : int) -> void:
 func _on_relay_room_closed(_reason : String) -> void:
 	if game_lobby_id <= 0:
 		return
-	if run_ended_by_host:
-		# Expected: the host leaves right after send_run_ended and Main is already on its
-		# way to the end-run screen. Just drop the room, no menu bounce.
-		leave_game_lobby()
-		return
 	_return_to_menu("Host left the lobby")
 
 
@@ -761,10 +749,7 @@ func _on_relay_connection_lost() -> void:
 		last_reject_reason = "unreachable"
 		emit_signal("join_blocked", "Could not reach the relay server. Check the address and your connection.")
 		return
-	if run_ended_by_host:
-		leave_game_lobby()
-		return
-	if _can_auto_rejoin():
+	if not run_ended_by_host and _can_auto_rejoin():   # after the run there is nothing to rejoin
 		_start_rejoin()
 		return
 	_return_to_menu("Lost the connection to the relay server")
@@ -1405,8 +1390,6 @@ func _dispatch(message_type : int, data : Dictionary, sender_id : int, wire_byte
 		_receive_host_round_start()
 	elif message_type == MessageType.MESSAGE_TYPE_SHOP_INVENTORY_ITEM_FOCUS:
 		_receive_shop_focus(data, sender_id)
-	elif message_type == MessageType.MESSAGE_TYPE_SHOP_CLOSE_POPUP:
-		_receive_shop_close_popup()
 	elif message_type == MessageType.MESSAGE_TYPE_LEAVE_SHOP:
 		_receive_leave_shop()
 
@@ -1456,6 +1439,10 @@ func _dispatch(message_type : int, data : Dictionary, sender_id : int, wire_byte
 		_receive_shop_meca_upgrade(data, sender_id)
 	elif message_type == MessageType.MESSAGE_TYPE_RESYNC:
 		_receive_resync(data, sender_id)
+	elif message_type == MessageType.MESSAGE_TYPE_RUN_RESTART:
+		_receive_run_restart(data, sender_id)
+	elif message_type == MessageType.MESSAGE_TYPE_BACK_TO_LOBBY:
+		_receive_back_to_lobby(sender_id)
 
 
 # Wall-clock stamp for lobby log lines ("[HH:MM:SS.mmm] "), so the two machines' logs can
@@ -1510,17 +1497,14 @@ func _receive_shop_go_button_pressed(data : Dictionary, sender_id : int) -> void
 	emit_signal("client_shop_go_button_pressed", data["CURRENT_STATE"], player_index)
 
 
-func shop_buy_item(item_string : String, player_index : int, is_meca : bool = false, effect_choice : int = -1) -> void:
-	if is_host():
-		request_shop_update([player_index])
-	else:
-		var data = {
-			"ITEM": item_string,
-			"MECA": is_meca,
-			"CHOICE": effect_choice,
-		}
-
-		send_p2p_packet(data, MessageType.MESSAGE_TYPE_SHOP_BUY_ITEM, game_lobby_owner_id)
+# Client -> host: buy a shop offer (its meca effect choice rides along).
+func shop_buy_item(item_string : String, is_meca : bool = false, effect_choice : int = -1) -> void:
+	var data = {
+		"ITEM": item_string,
+		"MECA": is_meca,
+		"CHOICE": effect_choice,
+	}
+	send_p2p_packet(data, MessageType.MESSAGE_TYPE_SHOP_BUY_ITEM, game_lobby_owner_id)
 
 
 func _receive_shop_buy_item(data : Dictionary, sender_id : int) -> void:
@@ -1539,11 +1523,9 @@ func _receive_shop_buy_item(data : Dictionary, sender_id : int) -> void:
 		emit_signal("client_shop_buy_item", data["ITEM"], player_index)
 
 
-func shop_dismantle_item(item_string : String, is_meca : bool, player_index : int) -> void:
-	if is_host():
-		request_shop_update([player_index])
-	else:
-		send_p2p_packet({"ITEM": item_string, "MECA": is_meca}, MessageType.MESSAGE_TYPE_SHOP_DISMANTLE_ITEM, game_lobby_owner_id)
+# Client -> host: dismantle a shop offer.
+func shop_dismantle_item(item_string : String, is_meca : bool) -> void:
+	send_p2p_packet({"ITEM": item_string, "MECA": is_meca}, MessageType.MESSAGE_TYPE_SHOP_DISMANTLE_ITEM, game_lobby_owner_id)
 
 
 func _receive_shop_dismantle_item(data : Dictionary, sender_id : int) -> void:
@@ -1554,11 +1536,9 @@ func _receive_shop_dismantle_item(data : Dictionary, sender_id : int) -> void:
 		emit_signal("client_shop_dismantle_item", data["ITEM"], data.get("MECA", false), player_index)
 
 
-func shop_meca_upgrade(weapon_index : int, upgraded_weapon_dict : Dictionary, player_index : int) -> void:
-	if is_host():
-		request_shop_update([player_index])
-	else:
-		send_p2p_packet({"WEAPON_INDEX": weapon_index, "UPGRADED": upgraded_weapon_dict}, MessageType.MESSAGE_TYPE_SHOP_MECA_UPGRADE, game_lobby_owner_id)
+# Client -> host: meca upgrade of an owned weapon (the finished weapon, by gear index).
+func shop_meca_upgrade(weapon_index : int, upgraded_weapon_dict : Dictionary) -> void:
+	send_p2p_packet({"WEAPON_INDEX": weapon_index, "UPGRADED": upgraded_weapon_dict}, MessageType.MESSAGE_TYPE_SHOP_MECA_UPGRADE, game_lobby_owner_id)
 
 
 func _receive_shop_meca_upgrade(data : Dictionary, sender_id : int) -> void:
@@ -1569,11 +1549,9 @@ func _receive_shop_meca_upgrade(data : Dictionary, sender_id : int) -> void:
 		emit_signal("client_shop_meca_upgrade", data["WEAPON_INDEX"], data["UPGRADED"], player_index)
 
 
-func shop_reroll(player_index : int) -> void:
-	if is_host():
-		request_shop_update([player_index])
-	else:
-		send_p2p_packet({}, MessageType.MESSAGE_TYPE_SHOP_REROLL, game_lobby_owner_id)
+# Client -> host: reroll this player's shop.
+func shop_reroll() -> void:
+	send_p2p_packet({}, MessageType.MESSAGE_TYPE_SHOP_REROLL, game_lobby_owner_id)
 
 
 func _receive_shop_reroll(sender_id : int) -> void:
@@ -1585,15 +1563,9 @@ func _receive_shop_reroll(sender_id : int) -> void:
 	emit_signal("client_shop_reroll", player_index)
 
 
-func shop_weapon_discard(weapon_string : String, player_index : int) -> void:
-	if is_host():
-		request_shop_update([player_index])
-	else:
-		var data = {
-			"WEAPON": weapon_string,
-		}
-
-		send_p2p_packet(data, MessageType.MESSAGE_TYPE_SHOP_WEAPON_DISCARD, game_lobby_owner_id)
+# Client -> host: recycle an owned weapon.
+func shop_weapon_discard(weapon_string : String) -> void:
+	send_p2p_packet({"WEAPON": weapon_string}, MessageType.MESSAGE_TYPE_SHOP_WEAPON_DISCARD, game_lobby_owner_id)
 
 
 func _receive_shop_weapon_discard(data : Dictionary, sender_id : int) -> void:
@@ -1658,16 +1630,13 @@ func _receive_shop_unlock_item(data : Dictionary, sender_id : int) -> void:
 	emit_signal("client_shop_unlock_item", data["ITEM"], player_index)
 
 
-func shop_combine_weapon(weapon_string : String, is_upgrade : bool, player_index : int) -> void:
-	if is_host():
-		request_shop_update([player_index])
-	else:
-		var data = {
-			"WEAPON": weapon_string,
-			"IS_UPGRADE": is_upgrade,
-		}
-
-		send_p2p_packet(data, MessageType.MESSAGE_TYPE_SHOP_COMBINE_WEAPON, game_lobby_owner_id)
+# Client -> host: combine an owned weapon with its pair.
+func shop_combine_weapon(weapon_string : String, is_upgrade : bool) -> void:
+	var data = {
+		"WEAPON": weapon_string,
+		"IS_UPGRADE": is_upgrade,
+	}
+	send_p2p_packet(data, MessageType.MESSAGE_TYPE_SHOP_COMBINE_WEAPON, game_lobby_owner_id)
 
 
 func _receive_shop_combine_weapon(data : Dictionary, sender_id : int) -> void:
@@ -1716,14 +1685,6 @@ func _receive_shop_focus(data : Dictionary, sender_id : int) -> void:
 
 func get_my_index() -> int:
 	return get_lobby_index_for_player(steam_id)
-
-
-func request_close_client_shop_popup(player_index : int) -> void:
-	send_p2p_packet({}, MessageType.MESSAGE_TYPE_SHOP_CLOSE_POPUP, lobby_members[player_index])
-
-
-func _receive_shop_close_popup() -> void:
-	emit_signal("close_popup")
 
 
 func leave_shop() -> void:
@@ -2144,14 +2105,7 @@ func _receive_resync(data : Dictionary, sender_id : int) -> void:
 		return
 	resync_state = data
 	_finish_rejoin()
-	# Anything queued for the scene that is about to be replaced.
-	_pending_state = null
-	_pending_chunks = []
-	_pending_sides = {}
-	_pending_state_events.clear()
-	_superseded_spawns = {}
-	Utils.remote_player_stats.clear()
-	get_tree().paused = false
+	_drop_queued_run_traffic()
 	var path : String = MenuData.game_scene if scene_kind == "main" else RunData.get_shop_scene_path()
 	var _error = get_tree().change_scene(path)
 
@@ -2164,8 +2118,7 @@ func _resume_run_from(data : Dictionary) -> bool:
 	if not parsed is Dictionary or not bool(parsed.get("has_run_state", false)):
 		return false
 	var options = $"/root/BrotogetherOptions"
-	options.in_multiplayer_game = false   # the run_data.gd extension's reset() would leave the room
-	RunData.reset()
+	_reset_run_data_in_room(false)
 	RunData.resume_from_state(ProgressDataLoaderV3.new().deserialize_run_state(parsed))
 	RunData.is_ban_mode_active = bool(data.get("BAN_MODE", false))
 	options.in_multiplayer_game = true
@@ -2175,6 +2128,108 @@ func _resume_run_from(data : Dictionary) -> bool:
 	Utils.reset_stat_caches()
 	RunData.reset_run_caches()
 	return true
+
+# RunData.reset() without leaving the room: the run_data.gd extension's reset() leaves it while
+# in_multiplayer_game is set. The caller sets in_multiplayer_game for the next screen.
+func _reset_run_data_in_room(restart : bool) -> void:
+	$"/root/BrotogetherOptions".in_multiplayer_game = false
+	RunData.reset(restart)
+
+
+# Anything queued for the scene that is about to be replaced.
+func _drop_queued_run_traffic() -> void:
+	_pending_state = null
+	_pending_chunks = []
+	_pending_sides = {}
+	_pending_state_events.clear()
+	_superseded_spawns = {}
+	Utils.remote_player_stats.clear()
+	get_tree().paused = false
+
+
+# Host, end-run screen "Restart": the same characters, weapons and danger again, in this room.
+# Clients rebuild the fresh run from the host's own run state (the RESYNC format: a client never
+# recorded the picks reset(true) replays), so every player starts identical. A seat emptied
+# during the run cannot replay, so that goes back to the lobby instead.
+func host_restart_run() -> void:
+	if not is_host() or game_lobby_id <= 0:
+		return
+	if not left_players.empty():
+		print("BTLOBBY " + bt_ts() + "restart with an empty seat: back to the lobby")
+		host_back_to_lobby()
+		return
+	_reset_run_data_in_room(true)
+	$"/root/BrotogetherOptions".in_multiplayer_game = true
+	print("BTLOBBY " + bt_ts() + "sending RUN_RESTART to %d members" % (lobby_members.size() - 1))
+	send_p2p_packet(_build_resync({}), MessageType.MESSAGE_TYPE_RUN_RESTART)
+	_start_restarted_run()
+
+
+func _receive_run_restart(data : Dictionary, sender_id : int) -> void:
+	if is_host() or sender_id != game_lobby_owner_id:
+		return
+	print("BTLOBBY " + bt_ts() + "received RUN_RESTART")
+	run_ended_by_host = false
+	if not _resume_run_from(data):
+		_return_to_menu("Could not rebuild your game from the host's state.")
+		return
+	_drop_queued_run_traffic()
+	_start_restarted_run()
+
+
+# Vanilla's Restart tail (base_end_run.gd _on_RestartButton_pressed).
+func _start_restarted_run() -> void:
+	MusicManager.play(0)
+	ProgressData.increment_stat("run_started")
+	var _error = get_tree().change_scene(MenuData.game_scene)
+	ProgressData.start_activity()
+
+
+# Host, end-run screen "New run" (and Restart with an empty seat): everyone goes back to this
+# room's character selection. Seats emptied during the run are dropped and the room takes
+# newcomers again until the next run is set up.
+func host_back_to_lobby() -> void:
+	if not is_host() or game_lobby_id <= 0:
+		return
+	var open_before := _roster_open_slot_count()
+	var removed := 0
+	var left : Array = left_players.keys()
+	left.sort()
+	left.invert()
+	for idx in left:
+		if idx > 0 and idx < lobby_members.size():
+			lobby_members.remove(idx)
+			lobby_member_names.remove(idx)
+			removed += 1
+	left_players.clear()
+	_pending_readmits.clear()
+	_readmit_timer.stop()
+	_readmitted_ms.clear()
+	_scene_mismatches.clear()
+	_normalize_locks(open_before + removed)
+	_lobby_open = true
+	_publish_roster()   # before BACK_TO_LOBBY: same reliable channel, so clients seat from it
+	print("BTLOBBY " + bt_ts() + "sending BACK_TO_LOBBY to %d members" % (lobby_members.size() - 1))
+	send_p2p_packet({}, MessageType.MESSAGE_TYPE_BACK_TO_LOBBY)
+	_back_to_lobby_local()
+
+
+func _receive_back_to_lobby(sender_id : int) -> void:
+	if is_host() or sender_id != game_lobby_owner_id:
+		return
+	print("BTLOBBY " + bt_ts() + "received BACK_TO_LOBBY")
+	_back_to_lobby_local()
+
+
+# Vanilla's New run (base_end_run.gd _on_NewRunButton_pressed), minus leaving the room.
+# in_multiplayer_game stays false: the lobby screens are not a run yet.
+func _back_to_lobby_local() -> void:
+	run_ended_by_host = false
+	_reset_run_data_in_room(false)
+	MusicManager.tween(-5)
+	_enter_lobby_scene()
+	ProgressData.start_activity()
+
 
 
 # The scene that just loaded after a RESYNC asks for it once: returns it (and forgets it) when

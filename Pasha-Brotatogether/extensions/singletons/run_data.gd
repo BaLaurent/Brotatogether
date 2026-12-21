@@ -13,11 +13,12 @@ func init_multiplayer() -> void:
 	steam_connection.leave_game_lobby()
 
 
-# Every way out of a run -- the end-of-run screen's New run / Restart / Exit buttons and the
-# in-game restart menu -- calls RunData.reset(), and vanilla clears is_coop_run and the player
-# count there. Nothing ever cleared brotatogether_options.in_multiplayer_game, so after a
-# network run every extension in this mod kept taking its multiplayer path in the next solo
-# run (which is how "new run" ended up on the co-op role-join screen).
+# Vanilla clears is_coop_run and the player count in RunData.reset(), but nothing cleared
+# brotatogether_options.in_multiplayer_game, so after a network run every extension in this mod
+# kept taking its multiplayer path in the next solo run. Every way out of a network run that does
+# not keep the room (Exit on the end-run screen, the in-game restart menu) goes through reset(),
+# which leaves the room. The end-run screen's Restart and New run keep it
+# (steam_connection.gd _reset_run_data_in_room).
 func reset(restart: bool = false) -> void :
 	if brotatogether_options != null and brotatogether_options.in_multiplayer_game:
 		brotatogether_options.in_multiplayer_game = false

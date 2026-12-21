@@ -18,7 +18,6 @@ var is_self_call = false
 var player_in_scene = [true, false, false, false]
 var waiting_to_start_round = false
 
-const RUN_END_LEAVE_DELAY : float = 3.0   # host: seconds between RUN_ENDED and leaving the lobby
 const SEND_RATE : float = 1.0 / 30.0   # snapshots (host) and position reports (clients) per second; replicas interpolate, see net/client_interp.gd
 var send_timer = SEND_RATE
 var my_player_index
@@ -1750,27 +1749,22 @@ func _on_WaveTimer_timeout() -> void:
 func _on_EndWaveTimer_timeout()->void :
 	if in_multiplayer_game:
 		if _run_ended_by_host:
-			# Client mirror of the host's run end (see _host_run_ended). The host has
-			# left the lobby by now; show the same end-run screen it is showing.
+			# Client mirror of the host's run end (see _host_run_ended): show the same end-run
+			# screen. The room stays open; the host's Restart / New run bring everyone along
+			# (steam_connection.gd host_restart_run / host_back_to_lobby).
 			_end_wave_timer_timedout = true
 			_wave_cleared_label.hide()
 			_wave_timer_label.hide()
 			_hud.hide()
 			if _is_run_won:
 				RunData.apply_run_won()
-			steam_connection.leave_game_lobby()
 			var _error = get_tree().change_scene(RunData.get_end_run_scene_path())
 		elif steam_connection.is_host():
 			if _is_run_lost or RunData.is_last_wave() or _is_run_won:
-				# Vanilla offers "Retry wave" once every player died; in multiplayer the
-				# lobby is gone by now and clients can't follow a retry, so the run ends
-				# for everyone (clients were told by send_run_ended in clean_up_room).
+				# Vanilla offers "Retry wave" once every player died; in multiplayer the run
+				# ends for everyone (clients were told by send_run_ended in clean_up_room) and
+				# the end-run screen keeps the room.
 				_is_wave_failed = false
-				# Leave a little later, not now: RUN_ENDED rides the reliable P2P stream (which can be
-				# backed up behind over-MTU snapshots) while "host left" comes from Steam's lobby
-				# service. A client that heard "host left" first bounced to the menu instead of
-				# showing the end-run screen.
-				steam_connection.leave_game_lobby_after(RUN_END_LEAVE_DELAY)
 			._on_EndWaveTimer_timeout()
 	else:
 		._on_EndWaveTimer_timeout()
@@ -1801,8 +1795,7 @@ func _on_player_died(p_player : Player, _args : Entity.DieArgs) -> void:
 func clean_up_room() -> void:
 	.clean_up_room()
 	# _set_run_states just decided the run's fate (every player dead, or the last wave
-	# cleared). Tell clients NOW -- the host leaves the lobby when its end-wave timer
-	# fires, and a client must hear "run over" before it hears "host left".
+	# cleared). Tell clients now, so their end-wave timer and end-run screen follow the host's.
 	if in_multiplayer_game and steam_connection.is_host() and (_is_run_lost or _is_run_won):
 		steam_connection.send_run_ended(_is_run_won, _end_wave_timer.wait_time)
 
