@@ -43,7 +43,7 @@ TEXT = {
         "if_blue": "If you see this:",
     },
 }
-ZIP = "Brotatogether-Relay-2.2.0.zip"
+ZIP = "Brotatogether-Relay-2.2.1.zip"
 
 
 def t(x, y, s, size=15, fill=DARK, weight="normal", anchor="start"):

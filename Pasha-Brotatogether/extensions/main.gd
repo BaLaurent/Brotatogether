@@ -116,7 +116,7 @@ var _puddle_ids := {}   # host: puddle node -> network id while active
 # Used to dedupe spawns
 var client_pending_ids = {}
 
-# Enemies ride the unreliable snapshot as fixed-order int ROWS (see _append_enemy_row /
+# Enemies ride the unreliable snapshot as fixed-order int ROWS (see _unit_row / _row_dict /
 # _apply_enemy_rows): [network_id, x, y, move_x*100, move_y*100, mod_a, mod_r, mod_g, mod_b].
 # The per-enemy string statics (scene filename + stats resource_path) are ~9x the row's bytes,
 # never change, and so are hoisted out of the 60 Hz snapshot into a one-shot RELIABLE spawn
@@ -131,22 +131,34 @@ const ENEMY_ROW_BYTES := 17
 # derive facing from the movement direction, but some 1.2 bosses face where their behavior
 # says, not where they move (the brachiosaurus's edge behavior points its head into the map:
 # on clients its head and tail were swapped).
-# ENEMY_PROJECTILES: packed bytes u32 id, i16 x, i16 y, i16 rot*1000, u8 file_idx (11 B) with the
-# distinct scene paths in a per-snapshot EP_FILES table. CONSUMABLES: int rows [id, x, y, file_idx]
-# + CS_FILES table. Each used to carry its ~50 B path string per object per tick (BTSIZE run 30:
+# ENEMY_PROJECTILES: packed bytes u32 id, i16 x, i16 y, i16 rot*1000, u8 file_idx (11 B), the
+# index into the EP_FILES path table (see _table_slot). CONSUMABLES: int rows [id, x, y, file_idx]
+# + CS_FILES. Each used to carry its ~50 B path string per object per tick (BTSIZE run 30:
 # ENEMY_PROJECTILES 4.6 KB at wave 8 with 100+ live enemies, CONSUMABLES ~1 KB).
 const EP_ROW_BYTES := 11
 # The file-index byte's top bit carries "lit" (hitbox enabled) for 1.2's lasers; 127 distinct
-# projectile scenes per snapshot is far more than any wave fields.
+# projectile scenes in one wave is far more than any wave fields.
 const EP_FILE_MASK := 127
 const EP_LIT_BIT := 128
 const CS_ROW_STRIDE := 4
-var _ep_files_out : Array = []   # EP_FILES for the snapshot being built (host)
-var _cs_files_out : Array = []   # CS_FILES for the snapshot being built (host)
-# PLAYER_PROJECTILES (1.6.6): same 11 B rows + PP_FILES table as ENEMY_PROJECTILES. As dicts
-# (five string keys + the scene path each) ~40 player bullets kept the T-Rex snapshot over the
+# PLAYER_PROJECTILES (1.6.6): same 11 B rows + PP_FILES as ENEMY_PROJECTILES. As dicts (five
+# string keys + the scene path each) ~40 player bullets kept the T-Rex snapshot over the
 # unreliable cap even with the enemy rows split out.
-var _pp_files_out : Array = []   # PP_FILES for the snapshot being built (host)
+# STRUCTURES (turrets, landmines, wandering bots): packed bytes u32 id, i16 x, i16 y, u8 file_idx
+# (ST_ROW_BYTES) + ST_FILES. PETS: _unit_row rows packed like the enemies' (ENEMY_ROW_BYTES)
+# + PET_KINDS (one PET_FILES index per row). Both used to ride as string-keyed dicts carrying
+# their scene path every tick: a summon build (40+ turrets/mines, a dozen pets) made them ~500 +
+# ~650 B of a 2.4 KB snapshot (BTSIZE 2026-12-20, waves 20-22), each snapshot crossing the MTU.
+const ST_ROW_BYTES := 9
+var _pet_kinds_out := PoolByteArray()   # PET_KINDS for the snapshot being built (host)
+# The path tables those file indexes point into. Append-only for this Main (one wave), so an
+# index never changes meaning: a table rides the snapshot for STATICS_FRESH_TICKS sends after it
+# grew, then every TABLE_RESEND_TICKS for a client that lost those. Rebuilt and sent every tick
+# they were ~350 B of a summon wave's snapshot.
+const TABLE_KEYS := ["PP_FILES", "EP_FILES", "CS_FILES", "ST_FILES", "PET_FILES"]
+const TABLE_RESEND_TICKS := 15
+var _tables := {}          # host: key -> [paths, path -> index, SEQ of the snapshot it grew in]
+var _client_tables := {}   # client: key -> the longest copy received this wave
 # ITEMS row: [network_id, x, y, scale_x*100, scale_y*100]. Materials used to ride as a
 # 5-key string dict each (~70 B); two danger-0 bots litter 40+ materials -> the snapshot
 # outgrew the ~1200 B unreliable MTU every tick from wave 3 (10k+ reliable fallbacks,
@@ -377,6 +389,7 @@ func _apply_interpolation() -> void:
 	if _interpolating:
 		_interp_nodes(ip, render_t, client_enemies)
 		_interp_nodes(ip, render_t, client_pets)
+		_interp_nodes(ip, render_t, client_structures)
 		_interp_nodes(ip, render_t, client_player_projectiles)
 		_interp_nodes(ip, render_t, client_enemy_projectiles)
 	for player_index in _players.size():
@@ -484,15 +497,14 @@ func _send_game_state() -> void:
 
 	state_dict["BIRTHS"] = _host_births_array()
 	state_dict["PLAYER_PROJECTILES"] = _host_player_projectiles_array()
-	state_dict["PP_FILES"] = _pp_files_out
 	state_dict["ITEMS"] = _host_items_array()
 	state_dict["CONSUMABLES"] = _host_consumables_array()
-	state_dict["CS_FILES"] = _cs_files_out
 	state_dict["NEUTRALS"] = _host_neutrals_array()
 	state_dict["STRUCTURES"] = _host_structures_array()
 	state_dict["PETS"] = _host_pets_array()
+	state_dict["PET_KINDS"] = _pet_kinds_out
+	state_dict["UNIT_HP"] = _host_unit_hp_rows()
 	state_dict["ENEMY_PROJECTILES"] = _host_enemy_projectiles_array()
-	state_dict["EP_FILES"] = _ep_files_out
 	state_dict["PUDDLES"] = _host_puddles_array()
 	state_dict["POACHER_ZONES"] = _host_poacher_zones()
 	state_dict["UPGRADE_MENU_STATUS"] = _host_menu_status()
@@ -535,6 +547,7 @@ func _send_game_state() -> void:
 
 	_state_seq += 1
 	state_dict["SEQ"] = _state_seq
+	_attach_tables(state_dict)
 	state_dict["SENT_AT_MS"] = Time.get_ticks_msec()
 	var solo_dict = state_dict
 	var live_enemies = int(enemy_rows.size() / ENEMY_ROW_STRIDE)
@@ -547,8 +560,9 @@ func _send_game_state() -> void:
 		# 110+ enemies: main ~1.2-1.4 KB with EP ~330, NEUTRALS ~220, ITEMS ~170).
 		var side = {"SEQ": _state_seq, "T": _state_t_out}
 		for k in SIDE_STATE_KEYS:
-			side[k] = state_dict[k]
-			state_dict.erase(k)
+			if state_dict.has(k):
+				side[k] = state_dict[k]
+				state_dict.erase(k)
 		steam_connection.send_side_state(side)
 	steam_connection.send_game_state(state_dict)
 	if steam_connection.last_packet_bytes > steam_connection.UNRELIABLE_MAX_BYTES:
@@ -587,6 +601,7 @@ func _side_state_update(side : Dictionary) -> void:
 		return
 	_side_seq = seq
 	_snap_t = int(side["T"])
+	_take_tables(side)
 	_apply_side_keys(side)
 
 
@@ -596,7 +611,7 @@ func _apply_side_keys(d : Dictionary) -> void:
 	if d.has("NEUTRALS"):
 		_update_neutrals(d["NEUTRALS"])
 	if d.has("ENEMY_PROJECTILES"):
-		_update_enemy_projectiles(d["ENEMY_PROJECTILES"], d.get("EP_FILES", []))
+		_update_enemy_projectiles(d["ENEMY_PROJECTILES"], _client_tables.get("EP_FILES", []))
 
 
 func _btsize_report(state_dict : Dictionary) -> void:
@@ -694,6 +709,7 @@ func _state_update(state_dict : Dictionary) -> void:
 		_update_player_position(players_array[player_index], player_index)
 	var _player_update_time = Time.get_ticks_usec() - before
 
+	_take_tables(state_dict)
 	# Fold snapshot-carried statics (fresh ids ride them with their own rows -- same
 	# channel, no reliable-vs-unreliable race) before decoding the rows that need them.
 	for spawn_id in state_dict.get("BATCHED_ENEMY_SPAWNS", {}):
@@ -718,7 +734,7 @@ func _state_update(state_dict : Dictionary) -> void:
 	var enemy_deaths_update_time = 0
 
 	before = Time.get_ticks_usec()
-	_update_player_projectiles(state_dict["PLAYER_PROJECTILES"], state_dict.get("PP_FILES", []))
+	_update_player_projectiles(state_dict["PLAYER_PROJECTILES"], _client_tables.get("PP_FILES", []))
 	var player_projectiles_update_time = Time.get_ticks_usec() - before
 
 	before = Time.get_ticks_usec()
@@ -733,17 +749,18 @@ func _state_update(state_dict : Dictionary) -> void:
 	var items_update_time = Time.get_ticks_usec() - before
 
 	before = Time.get_ticks_usec()
-	_update_consumables(state_dict["CONSUMABLES"], state_dict.get("CS_FILES", []))
+	_update_consumables(state_dict["CONSUMABLES"], _client_tables.get("CS_FILES", []))
 	var consumables_update_time = Time.get_ticks_usec() - before
 
 	var neutrals_update_time = 0
 
 	before = Time.get_ticks_usec()
-	_update_structures(state_dict["STRUCTURES"])
+	_update_structures(state_dict["STRUCTURES"], _client_tables.get("ST_FILES", []))
 	var structures_update_time = Time.get_ticks_usec() - before
 
 	before = Time.get_ticks_usec()
-	_update_pets(state_dict["PETS"])
+	_update_pets(state_dict["PETS"], _client_tables.get("PET_FILES", []), state_dict.get("PET_KINDS", PoolByteArray()))
+	_update_unit_hp(state_dict.get("UNIT_HP", PoolIntArray()))
 	var pets_update_time = Time.get_ticks_usec() - before
 
 	var enemy_projectiles_update_time = 0
@@ -779,8 +796,8 @@ func _state_update(state_dict : Dictionary) -> void:
 				state_dict["PLAYERS"].size(), int(state_dict["ENEMIES"].size() / ENEMY_ROW_BYTES), int(state_dict["BOSSES"].size() / ENEMY_ROW_BYTES),
 				int(state_dict["PLAYER_PROJECTILES"].size() / EP_ROW_BYTES) + int(state_dict.get("ENEMY_PROJECTILES", []).size() / EP_ROW_BYTES),
 				int(state_dict.get("ITEMS", []).size() / ITEM_ROW_STRIDE), int(state_dict["CONSUMABLES"].size() / CS_ROW_STRIDE),
-				state_dict.get("NEUTRALS", []).size(), state_dict["STRUCTURES"].size(),
-				state_dict["PETS"].size(), int(state_dict["BIRTHS"].size() / BIRTH_ROW_STRIDE)])
+				state_dict.get("NEUTRALS", []).size(), int(state_dict["STRUCTURES"].size() / ST_ROW_BYTES),
+				int(state_dict["PETS"].size() / ENEMY_ROW_BYTES), int(state_dict["BIRTHS"].size() / BIRTH_ROW_STRIDE)])
 
 
 func _state_events(events_dict : Dictionary) -> void:
@@ -963,14 +980,41 @@ static func _quantize_dir(v : float) -> int:
 	return 0
 
 
-# Build one enemy's 9-int row. On first sight of an id this tick, records its statics (scene
-# filename + stats resource_path) into `spawns` so they ride the reliable spawn event exactly
-# once instead of on every snapshot. Positions are quantized to whole pixels and movement to a
-# signed x100 int -- ints gzip far better than float bit patterns and sub-pixel precision is
-# imperceptible at 60 Hz (_quantize_dir never rounds a nonzero to 0, so the client's facing
-# survives). Field order MUST match _apply_enemy_rows' reader. Returns the row (PoolIntArray is
-# passed/returned BY VALUE in Godot 3.x, so the caller appends it -- a mutate-through-param
-# helper would silently write to a throwaway copy).
+# Host: the index of `path` in table `key` (TABLE_KEYS), appended on first use this wave.
+func _table_slot(key : String, path : String) -> int:
+	if not _tables.has(key):
+		_tables[key] = [[], {}, 0]
+	var table = _tables[key]
+	if not table[1].has(path):
+		table[1][path] = table[0].size()
+		table[0].push_back(path)
+		table[2] = _state_seq + 1   # the snapshot being built
+	return table[1][path]
+
+
+# Host: attach the tables that grew in the last STATICS_FRESH_TICKS sends, or all of them on
+# a resend tick.
+func _attach_tables(state_dict : Dictionary) -> void:
+	var resend = _state_seq % TABLE_RESEND_TICKS == 0
+	for key in _tables:
+		var table = _tables[key]
+		if resend or _state_seq - table[2] < STATICS_FRESH_TICKS:
+			state_dict[key] = table[0]
+
+
+# Client: keep each table's longest copy. A table only grows within a wave, so a longer copy is
+# never an older one, whatever order the unreliable packets arrived in.
+func _take_tables(d : Dictionary) -> void:
+	for key in TABLE_KEYS:
+		if d.has(key) and d[key].size() >= _client_tables.get(key, []).size():
+			_client_tables[key] = d[key]
+
+
+# Build one enemy's row (_unit_row). On first sight of an id this tick, records its statics
+# (scene filename + stats resource_path) into `spawns` so they ride the reliable spawn event
+# exactly once instead of on every snapshot. Returns the row (PoolIntArray is passed/returned
+# BY VALUE in Godot 3.x, so the caller appends it -- a mutate-through-param helper would
+# silently write to a throwaway copy).
 func _enemy_row(enemy, spawns : Dictionary) -> PoolIntArray:
 	var enemy_id = enemy.network_id
 	if not _enemy_statics_sent.has(enemy_id):
@@ -984,19 +1028,44 @@ func _enemy_row(enemy, spawns : Dictionary) -> PoolIntArray:
 		# removes the race; the events copy still covers the scene-load buffer window.
 		_statics_fresh[enemy_id] = [spawns[enemy_id], STATICS_FRESH_TICKS]
 
-	var modulate = enemy.sprite.self_modulate
+	return _unit_row(enemy)
+
+
+# The ENEMY_ROW_STRIDE ints every moving unit replica reads (enemies, bosses, pets): id,
+# position, movement x100, sprite modulate, facing. Positions are quantized to whole pixels and
+# movement to a signed x100 int -- ints gzip far better than float bit patterns and sub-pixel
+# precision is imperceptible at 60 Hz (_quantize_dir never rounds a nonzero to 0, so the
+# client's facing survives). Field order MUST match _row_dict; _pack_enemy_rows packs it.
+func _unit_row(unit) -> PoolIntArray:
+	var modulate = unit.sprite.self_modulate
 	var row := PoolIntArray()
-	row.push_back(enemy_id)
-	row.push_back(int(round(enemy.position.x)))
-	row.push_back(int(round(enemy.position.y)))
-	row.push_back(_quantize_dir(enemy._current_movement.x))
-	row.push_back(_quantize_dir(enemy._current_movement.y))
+	row.push_back(unit.network_id)
+	row.push_back(int(round(unit.position.x)))
+	row.push_back(int(round(unit.position.y)))
+	row.push_back(_quantize_dir(unit._current_movement.x))
+	row.push_back(_quantize_dir(unit._current_movement.y))
 	row.push_back(modulate.a8)
 	row.push_back(modulate.r8)
 	row.push_back(modulate.g8)
 	row.push_back(modulate.b8)
-	row.push_back(1 if enemy.sprite.scale.x < 0 else 0)
+	row.push_back(1 if unit.sprite.scale.x < 0 else 0)
 	return row
+
+
+# One _unit_row as the dict update_client_enemy / spawn_enemy / _spawn_pet read.
+static func _row_dict(rows : PoolIntArray, base : int) -> Dictionary:
+	return {
+		"NETWORK_ID": rows[base],
+		"X_POS": rows[base + 1],
+		"Y_POS": rows[base + 2],
+		"MOVE_X": rows[base + 3],
+		"MOVE_Y": rows[base + 4],
+		"MODULATE_A": rows[base + 5],
+		"MODULATE_R": rows[base + 6],
+		"MODULATE_G": rows[base + 7],
+		"MODULATE_B": rows[base + 8],
+		"MIRRORED": rows[base + 9] != 0,
+	}
 
 
 # [scene filename, stats resource_path, evolution]. Evolution (1.2, Primal Dread): 0 plain,
@@ -1056,12 +1125,12 @@ func _on_enemy_statics_requested(ids) -> void:
 	})
 
 
-# Decode a flat enemy/boss int-row buffer (see _append_enemy_row) and feed each enemy to the
+# Decode a flat enemy/boss int-row buffer (see _unit_row) and feed each enemy to the
 # existing dict-based _update_enemy. Statics for a not-yet-seen id arrive on the reliable spawn
 # event; if a positional row for a brand-new id beats its spawn event (unreliable can outrun
 # reliable), we skip it this tick -- the enemy simply appears one snapshot later once its
 # statics are known. Already-known and already-dead ids never need statics.
-# Wire packing for enemy rows (host side). Field order matches _enemy_row / _apply_enemy_rows.
+# Wire packing for enemy rows (host side). Field order matches _unit_row / _row_dict.
 func _pack_enemy_rows(rows : PoolIntArray) -> PoolByteArray:
 	var buf := StreamPeerBuffer.new()
 	var count = int(rows.size() / ENEMY_ROW_STRIDE)
@@ -1080,7 +1149,7 @@ func _pack_enemy_rows(rows : PoolIntArray) -> PoolByteArray:
 	return buf.data_array
 
 
-# Inverse of _pack_enemy_rows (client side): bytes back to the 9-int rows the reader expects.
+# Inverse of _pack_enemy_rows (client side): bytes back to the _unit_row ints _row_dict reads.
 func _unpack_enemy_rows(bytes : PoolByteArray) -> PoolIntArray:
 	var rows := PoolIntArray()
 	var buf := StreamPeerBuffer.new()
@@ -1119,18 +1188,7 @@ func _apply_enemy_rows(rows) -> int:
 			if not _missing_statics.has(enemy_id):
 				_missing_statics[enemy_id] = Engine.get_physics_frames()
 			continue
-		var enemy_dict = {
-			"NETWORK_ID": enemy_id,
-			"X_POS": rows[base + 1],
-			"Y_POS": rows[base + 2],
-			"MOVE_X": rows[base + 3],
-			"MOVE_Y": rows[base + 4],
-			"MODULATE_A": rows[base + 5],
-			"MODULATE_R": rows[base + 6],
-			"MODULATE_G": rows[base + 7],
-			"MODULATE_B": rows[base + 8],
-			"MIRRORED": rows[base + 9] != 0,
-		}
+		var enemy_dict = _row_dict(rows, base)
 		if not is_known:
 			var statics = client_enemy_statics[enemy_id]
 			enemy_dict["FILENAME"] = statics[0]
@@ -1156,6 +1214,13 @@ func _update_enemy(enemy_dict : Dictionary) -> void:
 		if not client_pending_ids.has(enemy_id):
 			client_pending_ids[enemy_id] = true
 			call_deferred("spawn_enemy", enemy_dict)
+
+
+# The original behaviors a replica swaps for client ones never enter the tree and nothing else
+# holds them: free them with the replica (they used to outlive it, ~1000 orphan nodes a wave
+# on a client).
+static func _free_with(replica : Node, detached : Node) -> void:
+	replica.connect("tree_exited", detached, "queue_free", [], Object.CONNECT_ONESHOT)
 
 
 func spawn_enemy(enemy_dict) -> void:
@@ -1187,6 +1252,7 @@ func spawn_enemy(enemy_dict) -> void:
 
 	var movement_behavior = enemy.get_node("MovementBehavior")
 	enemy.remove_child(movement_behavior)
+	_free_with(enemy, movement_behavior)
 	var client_movement_behavior = ClientMovementBehavior.new()
 	client_movement_behavior.set_name("MovementBehavior")
 	enemy.add_child(client_movement_behavior, true)
@@ -1199,6 +1265,7 @@ func spawn_enemy(enemy_dict) -> void:
 	for ab in attack_behaviors_to_replace:
 		var ab_name = ab.name
 		enemy.remove_child(ab)
+		_free_with(enemy, ab)
 		var client_ab = ClientShootingAttackBehavior.new() if ab is ShootingAttackBehavior else ClientAttackBehavior.new()
 		client_ab.set_name(ab_name)
 		enemy.add_child(client_ab, true)
@@ -1220,12 +1287,59 @@ func spawn_enemy(enemy_dict) -> void:
 	_entities_container.add_child(enemy)
 	enemy.set_meta("btg_ghost_enemy", true)
 	_apply_client_evolution(enemy, enemy_dict.get("EVOLUTION", 0))
+	if _interpolating and enemy is Boss:
+		_wire_replica_boss_lifebar(enemy)
 	if enemy.has_method("update_target"):
 		enemy.update_target()
 
 
+# Boss.init (host only, never run on a replica) is what hooks a boss's life bar to
+# health_updated and, for the fullscreen-bar bosses (brachiosaurus), swaps the in-world bar for
+# the HUD one. Replicas need the same wiring for UNIT_HP to move it: it sat full on clients.
+func _wire_replica_boss_lifebar(boss) -> void:
+	boss.connect("health_updated", boss, "on_health_updated")
+	if boss.use_fullscreen_lifebar:
+		boss.life_bar.hide()
+		boss._fullscreen_lifebar_canvas = Boss.FULLSCREEN_BOSS_LIFEBAR.instance()
+		get_tree().current_scene.add_child(boss._fullscreen_lifebar_canvas)
+		boss._fullscreen_lifebar = boss._fullscreen_lifebar_canvas.get_node("UIProgressBar")
+		boss._fullscreen_lifebar_canvas.get_node("BossName").text = tr(boss.fullscreen_boss_name)
+	elif not ProgressData.settings.hp_bar_on_bosses:
+		boss.life_bar.hide()
+
+
+# UNIT_HP: [id, current, max] for each live unit with a life bar -- bosses/elites and the
+# scapegoat / dino egg pets. Replicas take no damage, so this is the only source of their bars.
+func _host_unit_hp_rows() -> PoolIntArray:
+	var rows := PoolIntArray()
+	for units in [_entity_spawner.bosses, _entity_spawner.pets]:
+		for unit in units:
+			if is_instance_valid(unit) and not unit.dead and "life_bar" in unit:
+				rows.push_back(unit.network_id)
+				rows.push_back(unit.current_stats.health)
+				rows.push_back(unit.max_stats.health)
+	return rows
+
+
+# Client: health_updated drives the replica's own bar handler (wired above for bosses, in
+# _ready for the pets), emitted only when the host's values changed.
+func _update_unit_hp(rows) -> void:
+	for k in range(0, rows.size() - 2, 3):
+		var id = rows[k]
+		var unit = client_enemies[id] if client_enemies.has(id) else client_pets.get(id)
+		if not is_instance_valid(unit) or unit.dead:
+			continue
+		var current = rows[k + 1]
+		var maximum = rows[k + 2]
+		if current != unit.current_stats.health or maximum != unit.max_stats.health:
+			unit.current_stats.health = current
+			unit.max_stats.health = maximum
+			unit.emit_signal("health_updated", unit, current, maximum)
+
+
 func _ghost_state_update(state_dict: Dictionary, queue_delay_ms: int = 0) -> void:
 	var ghost_start_us: int = Time.get_ticks_usec()
+	_take_tables(state_dict)
 	var before: int
 
 	before = Time.get_ticks_usec()
@@ -1257,8 +1371,8 @@ func _ghost_state_update(state_dict: Dictionary, queue_delay_ms: int = 0) -> voi
 	var enemy_deaths_update_time = Time.get_ticks_usec() - before
 
 	before = Time.get_ticks_usec()
-	_update_enemy_projectiles(state_dict["ENEMY_PROJECTILES"], state_dict.get("EP_FILES", []))
-	_update_player_projectiles(state_dict["PLAYER_PROJECTILES"], state_dict.get("PP_FILES", []))
+	_update_enemy_projectiles(state_dict["ENEMY_PROJECTILES"], _client_tables.get("EP_FILES", []))
+	_update_player_projectiles(state_dict["PLAYER_PROJECTILES"], _client_tables.get("PP_FILES", []))
 	var proj_update_time = Time.get_ticks_usec() - before
 
 	before = Time.get_ticks_usec()
@@ -1270,7 +1384,7 @@ func _ghost_state_update(state_dict: Dictionary, queue_delay_ms: int = 0) -> voi
 	var items_update_time = Time.get_ticks_usec() - before
 
 	before = Time.get_ticks_usec()
-	_update_consumables(state_dict["CONSUMABLES"], state_dict.get("CS_FILES", []))
+	_update_consumables(state_dict["CONSUMABLES"], _client_tables.get("CS_FILES", []))
 	var consumables_update_time = Time.get_ticks_usec() - before
 
 	before = Time.get_ticks_usec()
@@ -1278,11 +1392,11 @@ func _ghost_state_update(state_dict: Dictionary, queue_delay_ms: int = 0) -> voi
 	var neutrals_update_time = Time.get_ticks_usec() - before
 
 	before = Time.get_ticks_usec()
-	_update_structures(state_dict["STRUCTURES"])
+	_update_structures(state_dict["STRUCTURES"], _client_tables.get("ST_FILES", []))
 	var structures_update_time = Time.get_ticks_usec() - before
 
 	before = Time.get_ticks_usec()
-	_update_pets(state_dict["PETS"])
+	_update_pets(state_dict["PETS"], _client_tables.get("PET_FILES", []), state_dict.get("PET_KINDS", PoolByteArray()))
 	var pets_update_time = Time.get_ticks_usec() - before
 
 	for explosion in state_dict["BATCHED_EXPLOSIONS"]:
@@ -1310,8 +1424,8 @@ func _ghost_state_update(state_dict: Dictionary, queue_delay_ms: int = 0) -> voi
 				state_dict["PLAYERS"].size(), int(state_dict["ENEMIES"].size() / ENEMY_ROW_BYTES), int(state_dict["BOSSES"].size() / ENEMY_ROW_BYTES),
 				int(state_dict["PLAYER_PROJECTILES"].size() / EP_ROW_BYTES) + int(state_dict["ENEMY_PROJECTILES"].size() / EP_ROW_BYTES),
 				int(state_dict["ITEMS"].size() / ITEM_ROW_STRIDE), int(state_dict["CONSUMABLES"].size() / CS_ROW_STRIDE),
-				state_dict["NEUTRALS"].size(), state_dict["STRUCTURES"].size(),
-				state_dict["PETS"].size(), int(state_dict["BIRTHS"].size() / BIRTH_ROW_STRIDE)])
+				state_dict["NEUTRALS"].size(), int(state_dict["STRUCTURES"].size() / ST_ROW_BYTES),
+				int(state_dict["PETS"].size() / ENEMY_ROW_BYTES), int(state_dict["BIRTHS"].size() / BIRTH_ROW_STRIDE)])
 
 
 func _apply_ghost_modulate() -> void:
@@ -1632,7 +1746,9 @@ func _update_births(rows) -> void:
 		if not client_births.has(network_id):
 			client_births[network_id] = _make_client_birth(network_id, Vector2(rows[base + 1], rows[base + 2]), rows[base + 3], _births_container)
 
-	for network_id in client_births:
+	# keys() copies: erasing from a Dictionary while iterating it ends a Godot 3 loop at the
+	# first erase, so only one stale replica went per snapshot and the rest lingered on screen.
+	for network_id in client_births.keys():
 		var old_birth = client_births[network_id]
 		if not current_births.has(network_id):
 			client_births.erase(network_id)
@@ -1641,8 +1757,6 @@ func _update_births(rows) -> void:
 
 func _host_player_projectiles_array() -> PoolByteArray:
 	var buf := StreamPeerBuffer.new()
-	var files := []
-	var file_index := {}
 
 	for child in _player_projectiles.get_children():
 		if child is PlayerProjectile and child._hitbox.active:
@@ -1654,16 +1768,12 @@ func _host_player_projectiles_array() -> PoolByteArray:
 				brotatogether_options.current_network_id = brotatogether_options.current_network_id + 1
 				server_player_projectile_ids[child] = network_id
 
-			var path = child.filename
-			if not file_index.has(path):
-				file_index[path] = files.size()
-				files.push_back(path)
+			var file_idx = _table_slot("PP_FILES", child.filename)
 			buf.put_u32(network_id)
 			buf.put_16(int(round(child.position.x)))
 			buf.put_16(int(round(child.position.y)))
 			buf.put_16(int(round(child.rotation * 1000.0)))
-			buf.put_u8(file_index[path])
-	_pp_files_out = files
+			buf.put_u8(file_idx)
 	return buf.data_array
 
 
@@ -1701,7 +1811,7 @@ func _update_player_projectiles(rows, files : Array = []) -> void:
 				client_pending_ids[network_id] = true
 				call_deferred("_spawn_player_projectile", player_projectile_dict)
 
-	for network_id in client_player_projectiles:
+	for network_id in client_player_projectiles.keys():
 		if not current_projectiles.has(network_id):
 			var proj = client_player_projectiles[network_id]
 			if is_instance_valid(proj) and proj.get_parent() != null:
@@ -1787,7 +1897,7 @@ func _update_items(rows) -> void:
 					"X_SCALE": rows[base + 3] / 100.0, "Y_SCALE": rows[base + 4] / 100.0,
 				})
 
-	for network_id in client_items:
+	for network_id in client_items.keys():
 		if not current_items.has(network_id):
 			client_items[network_id].queue_free()
 			client_items.erase(network_id)
@@ -1809,19 +1919,13 @@ func _spawn_item(item_dict : Dictionary) -> void:
 
 func _host_consumables_array() -> PoolIntArray:
 	var rows := PoolIntArray()
-	var files := []
-	var file_index := {}
 	for consumable in _consumables_container.get_children():
 		if consumable.visible and consumable.consumable_data != null:
-			var path = consumable.consumable_data.icon.load_path
-			if not file_index.has(path):
-				file_index[path] = files.size()
-				files.push_back(path)
+			var file_idx = _table_slot("CS_FILES", consumable.consumable_data.icon.load_path)
 			rows.push_back(_bt_item_network_id(consumable))
 			rows.push_back(int(round(consumable.global_position.x)))
 			rows.push_back(int(round(consumable.global_position.y)))
-			rows.push_back(file_index[path])
-	_cs_files_out = files
+			rows.push_back(file_idx)
 	return rows
 
 
@@ -1849,7 +1953,7 @@ func _update_consumables(rows, files : Array = []) -> void:
 					"LOAD_PATH": files[file_idx],
 				})
 
-	for network_id in client_consumables:
+	for network_id in client_consumables.keys():
 		if not current_consumables.has(network_id):
 			client_consumables[network_id].queue_free()
 			client_consumables.erase(network_id)
@@ -1898,7 +2002,7 @@ func _update_neutrals(neutrals_array : Array) -> void:
 				client_pending_ids[network_id] = true
 				call_deferred("_spawn_neutral", neutral_dict)
 
-	for network_id in client_neutrals:
+	for network_id in client_neutrals.keys():
 		if not network_id in current_neutrals:
 			client_neutrals[network_id].queue_free()
 			client_neutrals.erase(network_id)
@@ -1930,80 +2034,86 @@ func _spawn_neutral(neutral_dict : Dictionary) -> void:
 				shape.set_deferred("disabled", true)
 
 
-func _host_structures_array() -> Array:
-	var structures_array = []
-
+func _host_structures_array() -> PoolByteArray:
+	var buf := StreamPeerBuffer.new()
 	for structure in _entity_spawner.structures:
-		var structure_dict = {}
-
-		structure_dict["NETWORK_ID"] = structure.network_id
-		structure_dict["FILENAME"] = structure.filename
-		structure_dict["X_POS"] = structure.position.x
-		structure_dict["Y_POS"] = structure.position.y
-		structures_array.push_back(structure_dict)
-
-	return structures_array
+		if not is_instance_valid(structure) or structure.dead:
+			continue
+		buf.put_u32(structure.network_id)
+		buf.put_16(int(round(structure.position.x)))
+		buf.put_16(int(round(structure.position.y)))
+		buf.put_u8(_table_slot("ST_FILES", structure.filename))
+	return buf.data_array
 
 
-func _update_structures(structures_array : Array) -> void:
-	var current_structures = {}
-
-	for structure_dict in structures_array:
-		var network_id = structure_dict["NETWORK_ID"]
-		current_structures[network_id] = true
+# Absolute list: new ids spawn, missing ids go. Positions follow the host every tick: wandering
+# bots circle their player (on clients they used to stay where they spawned).
+func _update_structures(rows, files : Array = []) -> void:
+	if rows == null:
+		rows = PoolByteArray()
+	var current := {}
+	var buf := StreamPeerBuffer.new()
+	buf.data_array = rows
+	for _k in int(rows.size() / ST_ROW_BYTES):
+		var network_id = buf.get_u32()
+		var pos = Vector2(buf.get_16(), buf.get_16())
+		var file_idx = buf.get_u8()
+		if file_idx >= files.size():
+			continue
+		current[network_id] = true
+		if _interpolating:
+			_interp.push(network_id, _snap_t, pos)
 		if client_structures.has(network_id):
-			pass
-		else:
-			if not client_pending_ids.has(network_id):
-				client_pending_ids[network_id] = true
-				call_deferred("_spawn_structure", structure_dict)
+			var structure = client_structures[network_id]
+			if not _interpolating and is_instance_valid(structure):
+				structure.position = pos
+		elif not client_pending_ids.has(network_id):
+			client_pending_ids[network_id] = true
+			call_deferred("_spawn_structure", network_id, files[file_idx], pos)
 
+	var gone := []
 	for network_id in client_structures:
-		if not network_id in current_structures:
+		if not current.has(network_id):
+			gone.push_back(network_id)
+	for network_id in gone:
+		if is_instance_valid(client_structures[network_id]):
 			client_structures[network_id].queue_free()
-			client_structures.erase(network_id)
+		client_structures.erase(network_id)
+		_interp.forget(network_id)
 
 
-func _spawn_structure(structure_dict : Dictionary) -> void:
-	client_pending_ids.erase(structure_dict["NETWORK_ID"])
-	var filename = structure_dict["FILENAME"]
+func _spawn_structure(network_id : int, filename : String, pos : Vector2) -> void:
+	client_pending_ids.erase(network_id)
 	var structure = load(filename).instance()
-
-	structure.position.x = structure_dict["X_POS"]
-	structure.position.y = structure_dict["Y_POS"]
-
+	structure.position = pos
 	structure.stats = CLIENT_TURRET_STATS
 
-	client_structures[structure_dict["NETWORK_ID"]] = structure
+	client_structures[network_id] = structure
 
 	Utils.get_scene_node().add_child(structure)
 	structure.set_physics_process(false)
 	structure.set_process(false)
 
 
-func _host_pets_array() -> Array:
-	var pets_array = []
+func _host_pets_array() -> PoolByteArray:
+	var rows := PoolIntArray()
+	var kinds := PoolByteArray()
 	for pet in _entity_spawner.pets:
 		if not is_instance_valid(pet) or pet.dead:
 			continue
-		var pet_dict = {}
-		pet_dict["NETWORK_ID"] = pet.network_id
-		pet_dict["FILENAME"] = pet.filename
-		pet_dict["X_POS"] = pet.position.x
-		pet_dict["Y_POS"] = pet.position.y
-		pet_dict["MOVE_X"] = pet._current_movement.x
-		pet_dict["MOVE_Y"] = pet._current_movement.y
-		pet_dict["MODULATE_R"] = pet.sprite.self_modulate.r8
-		pet_dict["MODULATE_G"] = pet.sprite.self_modulate.g8
-		pet_dict["MODULATE_B"] = pet.sprite.self_modulate.b8
-		pet_dict["MODULATE_A"] = pet.sprite.self_modulate.a8
-		pets_array.push_back(pet_dict)
-	return pets_array
+		rows.append_array(_unit_row(pet))
+		kinds.push_back(_table_slot("PET_FILES", pet.filename))
+	_pet_kinds_out = kinds
+	return _pack_enemy_rows(rows)
 
 
-func _update_pets(pets_array: Array) -> void:
+func _update_pets(rows, files : Array = [], kinds : PoolByteArray = PoolByteArray()) -> void:
+	if rows == null:
+		rows = PoolByteArray()
+	rows = _unpack_enemy_rows(rows)
 	var current_pets = {}
-	for pet_dict in pets_array:
+	for k in int(rows.size() / ENEMY_ROW_STRIDE):
+		var pet_dict = _row_dict(rows, k * ENEMY_ROW_STRIDE)
 		var network_id = pet_dict["NETWORK_ID"]
 		current_pets[network_id] = true
 		if _interpolating:
@@ -2012,10 +2122,10 @@ func _update_pets(pets_array: Array) -> void:
 			var pet = client_pets[network_id]
 			if is_instance_valid(pet):
 				pet.call_deferred("update_client_enemy", pet_dict)
-		else:
-			if not client_pending_ids.has(network_id):
-				client_pending_ids[network_id] = true
-				call_deferred("_spawn_pet", pet_dict)
+		elif not client_pending_ids.has(network_id) and k < kinds.size() and kinds[k] < files.size():
+			client_pending_ids[network_id] = true
+			pet_dict["FILENAME"] = files[kinds[k]]
+			call_deferred("_spawn_pet", pet_dict)
 	var to_remove = []
 	for network_id in client_pets:
 		if not current_pets.has(network_id):
@@ -2038,6 +2148,7 @@ func _spawn_pet(pet_dict: Dictionary) -> void:
 	var movement_behavior = pet.get_node_or_null("MovementBehavior")
 	if movement_behavior:
 		pet.remove_child(movement_behavior)
+		_free_with(pet, movement_behavior)
 		var client_mb = ClientMovementBehavior.new()
 		client_mb.set_name("MovementBehavior")
 		pet.add_child(client_mb, true)
@@ -2046,6 +2157,7 @@ func _spawn_pet(pet_dict: Dictionary) -> void:
 	var target_behavior = pet.get_node_or_null("TargetBehavior")
 	if target_behavior:
 		pet.remove_child(target_behavior)
+		_free_with(pet, target_behavior)
 		var client_tb = ClientTargetBehavior.new()
 		client_tb.set_name("TargetBehavior")
 		pet.add_child(client_tb, true)
@@ -2054,6 +2166,7 @@ func _spawn_pet(pet_dict: Dictionary) -> void:
 	var attack_behavior = pet.get_node_or_null("AttackBehavior")
 	if attack_behavior:
 		pet.remove_child(attack_behavior)
+		_free_with(pet, attack_behavior)
 		var client_ab = ClientAttackBehavior.new()
 		client_ab.set_name("AttackBehavior")
 		pet.add_child(client_ab, true)
@@ -2077,8 +2190,6 @@ func _spawn_pet(pet_dict: Dictionary) -> void:
 
 func _host_enemy_projectiles_array() -> PoolByteArray:
 	var buf := StreamPeerBuffer.new()
-	var files := []
-	var file_index := {}
 
 	if is_instance_valid(_enemy_projectiles):
 		for enemy_projectile in _enemy_projectiles.get_children():
@@ -2091,17 +2202,13 @@ func _host_enemy_projectiles_array() -> PoolByteArray:
 					brotatogether_options.current_network_id = brotatogether_options.current_network_id + 1
 					server_enemy_projectile_ids[enemy_projectile] = network_id
 
-				var path = enemy_projectile.filename
-				if not file_index.has(path):
-					file_index[path] = files.size()
-					files.push_back(path)
+				var file_idx = _table_slot("EP_FILES", enemy_projectile.filename)
 				buf.put_u32(network_id)
 				buf.put_16(int(round(enemy_projectile.global_position.x)))
 				buf.put_16(int(round(enemy_projectile.global_position.y)))
 				buf.put_16(int(round(enemy_projectile.rotation * 1000.0)))
 				var lit = 0 if enemy_projectile._hitbox.is_disabled() else EP_LIT_BIT
-				buf.put_u8(file_index[path] | lit)
-	_ep_files_out = files
+				buf.put_u8(file_idx | lit)
 	return buf.data_array
 
 
@@ -2157,7 +2264,7 @@ func _update_enemy_projectiles(rows, files : Array = []) -> void:
 				client_pending_ids[network_id] = true
 				call_deferred("_spawn_enemy_projectile", enemy_projectile_dict)
 
-	for network_id in client_enemy_projectiles:
+	for network_id in client_enemy_projectiles.keys():
 		if not current_enemy_projectiles.has(network_id):
 			var proj = client_enemy_projectiles[network_id]
 			if is_instance_valid(proj) and proj.get_parent() != null:
@@ -2625,17 +2732,17 @@ func spawn_explosion(explosion_dict : Dictionary) -> void:
 	instance.call_deferred("start_explosion")
 
 
+# Pool only what this machine pools. Replica-only nodes (enemy replicas, explosion replays,
+# projectile copies a local hit or timer pulled off the tree) have no pool here and are freed:
+# merely detaching them leaked ~100 orphan nodes a second on a client in a mines/turrets wave,
+# for the rest of the run.
 func add_node_to_pool(node: Node, id) -> void:
-	if node.has_meta("btg_ghost_enemy"):
-		if node.get_parent() != null:
-			node.get_parent().remove_child(node)
-		node.queue_free()
-		return
-	# id may be null for client-spawned projectiles that have no pool_id meta
-	if id != null and _pool.has(id):
+	if id != null and _pool.has(id) and not node.has_meta("btg_ghost_enemy"):
 		.add_node_to_pool(node, id)
-	elif node.get_parent() != null:
+		return
+	if node.get_parent() != null:
 		node.get_parent().remove_child(node)
+	node.queue_free()
 
 
 # A member left mid-run. The host treats it as a death (the authoritative path: propagates via

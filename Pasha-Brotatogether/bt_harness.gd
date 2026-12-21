@@ -1226,7 +1226,32 @@ func _hb_tick() -> void:
 		fx = "%d/%d" % [scene._bt_local_hits, scene._bt_player_flashes]
 		if "_bt_player_flash_ok" in scene:
 			fx += "/%d" % scene._bt_player_flash_ok
-	print("BTHARNESS hb %s scene=%s paused=%s wave=%d wave_time=%s chooser=%s lobby=%d seq=%s net=%s cli=%s pl=%s hp=%s fps=%d fx=%s dil=%s" % [_wall_clock(), sname, str(tree.paused), RunData.current_wave, wave_time, chooser, lobby, seq, net, cli, pl, hp, fps, fx, dil])
+	# boss=cur/max:bar per live boss/elite, bar = the % its life bar draws (in-world or the
+	# fullscreen HUD one). Both machines must agree: a client bar stuck at 100 while the host's
+	# drops = UNIT_HP not applied. sum=structures/pets on this machine (host: spawner lists,
+	# client: replicas), the summon load behind an fps/BTSIZE reading.
+	var boss = "n/a"
+	var summons = "n/a"
+	if scene != null and ("_entity_spawner" in scene) and is_instance_valid(scene._entity_spawner) and sc != null:
+		var bosses = scene._entity_spawner.bosses
+		summons = "%d/%d" % [scene._entity_spawner.structures.size(), scene._entity_spawner.pets.size()]
+		if not sc.is_host() and ("client_enemies" in scene):
+			bosses = scene.client_enemies.values()
+			summons = "%d/%d" % [scene.client_structures.size(), scene.client_pets.size()]
+		var parts = []
+		for b in bosses:
+			if not is_instance_valid(b) or not (b is Boss) or b.dead:
+				continue
+			var bar = b._fullscreen_lifebar if is_instance_valid(b._fullscreen_lifebar) else b.life_bar
+			parts.append("%d/%d:%d" % [b.current_stats.health, b.max_stats.health, int(bar.value)])
+		boss = PoolStringArray(parts).join(",") if not parts.empty() else "-"
+	# nodes=nodes/orphan nodes: host and client draw the same scene, so client orphans far above
+	# the host's (or climbing every wave) are a replica leak.
+	# phys=ms of the last physics step (the host's snapshot build runs there too): above ~16 the
+	# simulation cannot keep 60 ticks a second and the frame rate collapses.
+	var nodes = "%d/%d phys=%.1f" % [Performance.get_monitor(Performance.OBJECT_NODE_COUNT),
+			Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT), Performance.get_monitor(Performance.TIME_PHYSICS_PROCESS) * 1000.0]
+	print("BTHARNESS hb %s scene=%s paused=%s wave=%d wave_time=%s chooser=%s lobby=%d seq=%s net=%s cli=%s pl=%s hp=%s fps=%d fx=%s dil=%s boss=%s sum=%s nodes=%s" % [_wall_clock(), sname, str(tree.paused), RunData.current_wave, wave_time, chooser, lobby, seq, net, cli, pl, hp, fps, fx, dil, boss, summons, nodes])
 
 
 # --- Release-candidate lobby automation (host) -------------------------------------------
