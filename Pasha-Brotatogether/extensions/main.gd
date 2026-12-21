@@ -549,24 +549,24 @@ func _send_game_state() -> void:
 	state_dict["SEQ"] = _state_seq
 	_attach_tables(state_dict)
 	state_dict["SENT_AT_MS"] = Time.get_ticks_msec()
-	var solo_dict = state_dict
 	var live_enemies = int(enemy_rows.size() / ENEMY_ROW_STRIDE)
-	if live_enemies > ENEMY_SPLIT_MIN and not brotatogether_options.is_solo_test:
-		solo_dict = state_dict.duplicate()
+	var split_enemies = live_enemies > ENEMY_SPLIT_MIN and not brotatogether_options.is_solo_test
+	# The side sections leave the main packet in dense waves, and whenever the last tick's state
+	# outgrew one datagram: a summon build with few enemies alive sent 2-2.8 KB snapshots every
+	# tick (2-3 unreliable fragments per hop, one lost fragment drops the whole snapshot).
+	var split_side = split_enemies or (_last_state_bytes > steam_connection.UNRELIABLE_MAX_BYTES \
+			and not brotatogether_options.is_solo_test)
+	if split_enemies:
 		state_dict["ENEMIES"] = PoolByteArray()
 		state_dict["ENEMY_CHUNKS"] = int(ceil(float(live_enemies) / ENEMY_CHUNK_ROWS))
 		_send_enemy_chunks(enemy_rows, snap_spawns)
-		# Same dense waves: the next-fattest sections ride their own packet too (BTSIZE at
-		# 110+ enemies: main ~1.2-1.4 KB with EP ~330, NEUTRALS ~220, ITEMS ~170).
-		var side = {"SEQ": _state_seq, "T": _state_t_out}
-		for k in SIDE_STATE_KEYS:
-			if state_dict.has(k):
-				side[k] = state_dict[k]
-				state_dict.erase(k)
-		steam_connection.send_side_state(side)
+	var side_bytes = 0
+	if split_side:
+		side_bytes = _send_side_packets(state_dict)
 	steam_connection.send_game_state(state_dict)
 	if steam_connection.last_packet_bytes > steam_connection.UNRELIABLE_MAX_BYTES:
 		_btsize_report(state_dict)
+	_last_state_bytes = steam_connection.last_packet_bytes + side_bytes
 
 	# Only send the reliable events packet when something actually happened this tick.
 	var has_events = false
@@ -579,7 +579,7 @@ func _send_game_state() -> void:
 
 	if brotatogether_options.is_solo_test:
 		# Solo ghost replay expects one combined dict (positions + batches together).
-		var merged = solo_dict.duplicate()
+		var merged = state_dict.duplicate()
 		for k in events_dict:
 			merged[k] = events_dict[k]
 		_ghost_queue.push_back({"time": Time.get_ticks_msec(), "state": merged})
@@ -589,29 +589,92 @@ func _send_game_state() -> void:
 # gzip size so the next shrink targets the real hog instead of a guess.
 var _btsize_next_ms : int = 0
 
-# Sections a dense snapshot moves into MESSAGE_TYPE_SIDE_STATE. Each is an absolute list the
-# client rebuilds from, so a lost side packet only leaves them one tick old.
-const SIDE_STATE_KEYS := ["ITEMS", "NEUTRALS", "ENEMY_PROJECTILES", "EP_FILES"]
-var _side_seq : int = 0   # client: newest SEQ whose SIDE_STATE_KEYS were applied
+# Sections an oversized or dense snapshot moves into MESSAGE_TYPE_SIDE_STATE packets, each kept
+# under the unreliable cap (BTSIZE, summon wave with ~10 enemies: ITEMS ~460, PETS ~380,
+# STRUCTURES ~300, EP ~250, PP+table ~260, CONSUMABLES+table ~330 B). Each is an absolute list
+# the client rebuilds from, so a lost side packet only leaves it one tick old. A section's path
+# table travels with its rows; the first key names the section.
+const SIDE_SECTIONS := [["ITEMS"], ["NEUTRALS"], ["ENEMY_PROJECTILES", "EP_FILES"],
+		["PLAYER_PROJECTILES", "PP_FILES"], ["CONSUMABLES", "CS_FILES"], ["STRUCTURES", "ST_FILES"],
+		["PETS", "PET_KINDS", "PET_FILES"]]
+const SIDE_PACKET_OVERHEAD := 100   # SEQ, T, key names, gzip and relay headers
+var _side_seqs := {}   # client: section's first key -> newest SEQ applied for it
+var _last_state_bytes : int = 0   # host: last tick's MAIN_STATE + SIDE_STATE payload bytes
+
+
+# Host: moves the SIDE_SECTIONS out of the main snapshot into as few SIDE_STATE packets as fit
+# the unreliable cap. Each section's own gzip size is the estimate (packed together they compress
+# further); a section over the cap by itself rides alone. A packet's PART is its first section,
+# which the client coalesces by. Returns the bytes sent.
+func _send_side_packets(state_dict : Dictionary) -> int:
+	var budget = steam_connection.UNRELIABLE_MAX_BYTES - SIDE_PACKET_OVERHEAD
+	var sent = 0
+	var side = {}
+	var used = 0
+	for section in SIDE_SECTIONS:
+		if not state_dict.has(section[0]):
+			continue
+		var size = 0
+		for k in section:
+			if state_dict.has(k):
+				size += var2bytes(state_dict[k]).compress(File.COMPRESSION_GZIP).size()
+		if used > 0 and used + size > budget:
+			sent += _send_side(side)
+			side = {}
+			used = 0
+		if used == 0:
+			side["PART"] = section[0]
+		for k in section:
+			if state_dict.has(k):
+				side[k] = state_dict[k]
+				state_dict.erase(k)
+		used += size
+	if used > 0:
+		sent += _send_side(side)
+	return sent
+
+
+func _send_side(side : Dictionary) -> int:
+	side["SEQ"] = _state_seq
+	side["T"] = _state_t_out
+	steam_connection.send_side_state(side)
+	return steam_connection.last_packet_bytes
+
 
 func _side_state_update(side : Dictionary) -> void:
-	var seq = int(side.get("SEQ", 0))
-	if seq <= _side_seq:
-		_bt_stale += 1
-		return
-	_side_seq = seq
 	_snap_t = int(side["T"])
 	_take_tables(side)
-	_apply_side_keys(side)
+	if not _apply_side_keys(side, int(side.get("SEQ", 0))):
+		_bt_stale += 1
 
 
-func _apply_side_keys(d : Dictionary) -> void:
-	if d.has("ITEMS"):
-		_update_items(d["ITEMS"])
-	if d.has("NEUTRALS"):
-		_update_neutrals(d["NEUTRALS"])
-	if d.has("ENEMY_PROJECTILES"):
-		_update_enemy_projectiles(d["ENEMY_PROJECTILES"], _client_tables.get("EP_FILES", []))
+# Applies each SIDE_SECTIONS section `d` carries (a SIDE_STATE packet or an unsplit MAIN_STATE)
+# unless a newer copy of it was already applied: sections of one tick ride different packets.
+# Returns whether any section was applied.
+func _apply_side_keys(d : Dictionary, seq : int) -> bool:
+	var applied = false
+	for section in SIDE_SECTIONS:
+		var k = section[0]
+		if not d.has(k) or seq <= _side_seqs.get(k, 0):
+			continue
+		_side_seqs[k] = seq
+		applied = true
+		match k:
+			"ITEMS":
+				_update_items(d[k])
+			"NEUTRALS":
+				_update_neutrals(d[k])
+			"ENEMY_PROJECTILES":
+				_update_enemy_projectiles(d[k], _client_tables.get("EP_FILES", []))
+			"PLAYER_PROJECTILES":
+				_update_player_projectiles(d[k], _client_tables.get("PP_FILES", []))
+			"CONSUMABLES":
+				_update_consumables(d[k], _client_tables.get("CS_FILES", []))
+			"STRUCTURES":
+				_update_structures(d[k], _client_tables.get("ST_FILES", []))
+			"PETS":
+				_update_pets(d[k], _client_tables.get("PET_FILES", []), d.get("PET_KINDS", PoolByteArray()))
+	return applied
 
 
 func _btsize_report(state_dict : Dictionary) -> void:
@@ -733,35 +796,24 @@ func _state_update(state_dict : Dictionary) -> void:
 	# Enemy deaths + flashes + explosions moved to _state_events (reliable channel).
 	var enemy_deaths_update_time = 0
 
-	before = Time.get_ticks_usec()
-	_update_player_projectiles(state_dict["PLAYER_PROJECTILES"], _client_tables.get("PP_FILES", []))
-	var player_projectiles_update_time = Time.get_ticks_usec() - before
+	var player_projectiles_update_time = 0   # a side section, applied below
 
 	before = Time.get_ticks_usec()
 	call_deferred("_update_births", state_dict["BIRTHS"])
 	var births_update_time = Time.get_ticks_usec() - before
 
-	# ITEMS / NEUTRALS / ENEMY_PROJECTILES are absent when they rode a SIDE_STATE packet.
+	# The SIDE_SECTIONS that rode a SIDE_STATE packet are absent here.
 	before = Time.get_ticks_usec()
-	if state_dict.has("ITEMS") and seq > _side_seq:
-		_side_seq = seq
-		_apply_side_keys(state_dict)
+	_apply_side_keys(state_dict, seq)
 	var items_update_time = Time.get_ticks_usec() - before
 
-	before = Time.get_ticks_usec()
-	_update_consumables(state_dict["CONSUMABLES"], _client_tables.get("CS_FILES", []))
-	var consumables_update_time = Time.get_ticks_usec() - before
+	var consumables_update_time = 0
 
 	var neutrals_update_time = 0
 
-	before = Time.get_ticks_usec()
-	_update_structures(state_dict["STRUCTURES"], _client_tables.get("ST_FILES", []))
-	var structures_update_time = Time.get_ticks_usec() - before
-
-	before = Time.get_ticks_usec()
-	_update_pets(state_dict["PETS"], _client_tables.get("PET_FILES", []), state_dict.get("PET_KINDS", PoolByteArray()))
+	var structures_update_time = 0   # structures and pets are side sections, applied above
+	var pets_update_time = 0
 	_update_unit_hp(state_dict.get("UNIT_HP", PoolIntArray()))
-	var pets_update_time = Time.get_ticks_usec() - before
 
 	var enemy_projectiles_update_time = 0
 
@@ -794,10 +846,10 @@ func _state_update(state_dict : Dictionary) -> void:
 				sound_update_time + sound_2d_update_time,
 				enemy_deaths_update_time,
 				state_dict["PLAYERS"].size(), int(state_dict["ENEMIES"].size() / ENEMY_ROW_BYTES), int(state_dict["BOSSES"].size() / ENEMY_ROW_BYTES),
-				int(state_dict["PLAYER_PROJECTILES"].size() / EP_ROW_BYTES) + int(state_dict.get("ENEMY_PROJECTILES", []).size() / EP_ROW_BYTES),
-				int(state_dict.get("ITEMS", []).size() / ITEM_ROW_STRIDE), int(state_dict["CONSUMABLES"].size() / CS_ROW_STRIDE),
-				state_dict.get("NEUTRALS", []).size(), int(state_dict["STRUCTURES"].size() / ST_ROW_BYTES),
-				int(state_dict["PETS"].size() / ENEMY_ROW_BYTES), int(state_dict["BIRTHS"].size() / BIRTH_ROW_STRIDE)])
+				int(state_dict.get("PLAYER_PROJECTILES", PoolByteArray()).size() / EP_ROW_BYTES) + int(state_dict.get("ENEMY_PROJECTILES", []).size() / EP_ROW_BYTES),
+				int(state_dict.get("ITEMS", []).size() / ITEM_ROW_STRIDE), int(state_dict.get("CONSUMABLES", PoolIntArray()).size() / CS_ROW_STRIDE),
+				state_dict.get("NEUTRALS", []).size(), int(state_dict.get("STRUCTURES", PoolByteArray()).size() / ST_ROW_BYTES),
+				int(state_dict.get("PETS", PoolByteArray()).size() / ENEMY_ROW_BYTES), int(state_dict["BIRTHS"].size() / BIRTH_ROW_STRIDE)])
 
 
 func _state_events(events_dict : Dictionary) -> void:

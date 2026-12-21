@@ -834,6 +834,15 @@ func _ap_shop(sc, scene) -> void:
 				return
 		if _shop_buy:
 			_print_shop_state(scene)
+		# A client's GO is ignored until the host's first shop packet lands (coop_shop.gd
+		# _bt_client_shop_not_ready); under packet loss that took longer than the hold, and the
+		# one press was lost: the run then waited in the shop forever.
+		var waited = 0.0
+		while scene.has_method("_bt_client_shop_not_ready") and scene._bt_client_shop_not_ready() and waited < 30.0:
+			yield(get_tree().create_timer(0.25), "timeout")
+			waited += 0.25
+			if not is_instance_valid(scene) or scene != get_tree().current_scene:
+				return
 		scene._on_GoButton_pressed(_local_idx)
 		print("BTHARNESS autoplay shop: GO pressed for player %d" % _local_idx)
 
@@ -1251,7 +1260,14 @@ func _hb_tick() -> void:
 	# simulation cannot keep 60 ticks a second and the frame rate collapses.
 	var nodes = "%d/%d phys=%.1f" % [Performance.get_monitor(Performance.OBJECT_NODE_COUNT),
 			Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT), Performance.get_monitor(Performance.TIME_PHYSICS_PROCESS) * 1000.0]
-	print("BTHARNESS hb %s scene=%s paused=%s wave=%d wave_time=%s chooser=%s lobby=%d seq=%s net=%s cli=%s pl=%s hp=%s fps=%d fx=%s dil=%s boss=%s sum=%s nodes=%s" % [_wall_clock(), sname, str(tree.paused), RunData.current_wave, wave_time, chooser, lobby, seq, net, cli, pl, hp, fps, fx, dil, boss, summons, nodes])
+	# vis=player bullets/materials/consumables in the tree: same scene on both machines, so the
+	# client's counts must track the host's (0 on a client while the host has some = a side
+	# section not drawn; far above = stale replicas left on screen).
+	var vis = "n/a"
+	if scene != null and ("_player_projectiles" in scene) and is_instance_valid(scene._player_projectiles):
+		vis = "%d/%d/%d" % [scene._player_projectiles.get_child_count(), scene._materials_container.get_child_count(),
+				scene._consumables_container.get_child_count()]
+	print("BTHARNESS hb %s scene=%s paused=%s wave=%d wave_time=%s chooser=%s lobby=%d seq=%s net=%s cli=%s pl=%s hp=%s fps=%d fx=%s dil=%s boss=%s sum=%s nodes=%s vis=%s" % [_wall_clock(), sname, str(tree.paused), RunData.current_wave, wave_time, chooser, lobby, seq, net, cli, pl, hp, fps, fx, dil, boss, summons, nodes, vis])
 
 
 # --- Release-candidate lobby automation (host) -------------------------------------------

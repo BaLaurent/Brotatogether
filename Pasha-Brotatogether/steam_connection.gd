@@ -76,8 +76,8 @@ enum MessageType {
 	# Host -> clients (UNRELIABLE), 1.6.6: enemy rows split out of a dense MAIN_STATE in
 	# chunks small enough for one datagram. {SEQ, ENEMIES, BATCHED_ENEMY_SPAWNS}
 	MESSAGE_TYPE_ENEMY_ROWS,
-	# Host -> clients (UNRELIABLE), 1.6.12: the SIDE_STATE_KEYS sections (main.gd) of a dense
-	# MAIN_STATE, so the main snapshot stays under the unreliable cap. {SEQ, ITEMS, ...}
+	# Host -> clients (UNRELIABLE), 1.6.12: SIDE_SECTIONS (main.gd) split out of a dense or
+	# oversized MAIN_STATE, packed to stay under the unreliable cap. {SEQ, T, ITEMS, ...}
 	MESSAGE_TYPE_SIDE_STATE,
 
 	# --- Relay-era types. Appended at the end: the order is part of the wire contract. ---
@@ -443,7 +443,9 @@ func _ready():
 # arrive every tick instead of in reliable bursts, which fed that loop harder.
 var _pending_state = null
 var _pending_chunks := []
-var _pending_side = null   # newest SIDE_STATE since the last rendered frame
+# Newest SIDE_STATE per PART since the last rendered frame. One tick's side sections can span
+# several packets (main.gd _send_side_packets); keeping a single newest one dropped the others.
+var _pending_sides := {}
 
 func _queue_game_state(data : Dictionary) -> void:
 	if _pending_state != null:
@@ -461,10 +463,11 @@ func _process(_delta : float) -> void:
 		var batch = _pending_chunks
 		_pending_chunks = []
 		_emit_newest_enemy_chunks(batch)
-	if _pending_side != null:
-		var side = _pending_side
-		_pending_side = null
-		emit_signal("side_state", side)
+	if not _pending_sides.empty():
+		var sides = _pending_sides.values()
+		_pending_sides = {}
+		for side in sides:
+			emit_signal("side_state", side)
 
 
 func _physics_process(_delta : float) -> void:
@@ -1413,9 +1416,11 @@ func _dispatch(message_type : int, data : Dictionary, sender_id : int, wire_byte
 		if not is_host():
 			_pending_chunks.push_back(data)
 	elif message_type == MessageType.MESSAGE_TYPE_SIDE_STATE:
-		# Absolute state like MAIN_STATE: only the newest one matters.
-		if not is_host() and (_pending_side == null or int(data.get("SEQ", 0)) > int(_pending_side.get("SEQ", 0))):
-			_pending_side = data
+		# Absolute state like MAIN_STATE: only the newest copy of each part matters.
+		if not is_host():
+			var part = str(data.get("PART", ""))
+			if not _pending_sides.has(part) or int(data.get("SEQ", 0)) > int(_pending_sides[part].get("SEQ", 0)):
+				_pending_sides[part] = data
 	elif message_type == MessageType.MESSAGE_TYPE_CLIENT_POSITION:
 		_receive_client_position(data, sender_id)
 
@@ -1684,7 +1689,7 @@ func _receive_host_round_start() -> void:
 	_pending_state_events.clear()
 	_pending_state = null
 	_pending_chunks.clear()
-	_pending_side = null
+	_pending_sides.clear()
 	# Shop-time stat overrides must never leak into combat: the client's own player
 	# would read frozen shop values (speed, HP...) in its local simulation.
 	Utils.remote_player_stats.clear()
@@ -2133,7 +2138,7 @@ func _receive_resync(data : Dictionary, sender_id : int) -> void:
 	# Anything queued for the scene that is about to be replaced.
 	_pending_state = null
 	_pending_chunks = []
-	_pending_side = null
+	_pending_sides = {}
 	_pending_state_events.clear()
 	_superseded_spawns = {}
 	Utils.remote_player_stats.clear()
