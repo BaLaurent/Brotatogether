@@ -1491,15 +1491,10 @@ func _receive_shop_update(data : Dictionary) -> void:
 	emit_signal("shop_lobby_update", data)
 
 
-func shop_go_button_pressed(current_state : bool) -> void:
-	if is_host():
-		request_shop_update()
-	else:
-		var data = {
-			"CURRENT_STATE": current_state,
-		}
-
-		send_p2p_packet(data, MessageType.MESSAGE_TYPE_SHOP_GO_BUTTON_UPDATED, game_lobby_owner_id)
+# Client: asks the host for this player's GO state (true = ready). The host applies it only if it
+# changes anything (coop_shop.gd _bt_set_go); its next shop packet brings the state back.
+func shop_go_button_pressed(pressed : bool) -> void:
+	send_p2p_packet({"CURRENT_STATE": pressed}, MessageType.MESSAGE_TYPE_SHOP_GO_BUTTON_UPDATED, game_lobby_owner_id)
 
 
 func _receive_shop_go_button_pressed(data : Dictionary, sender_id : int) -> void:
@@ -1513,10 +1508,6 @@ func _receive_shop_go_button_pressed(data : Dictionary, sender_id : int) -> void
 
 	var player_index : int = get_lobby_index_for_player(sender_id)
 	emit_signal("client_shop_go_button_pressed", data["CURRENT_STATE"], player_index)
-
-
-func shop_go_button_exited() -> void:
-	shop_go_button_pressed(false)
 
 
 func shop_buy_item(item_string : String, player_index : int, is_meca : bool = false, effect_choice : int = -1) -> void:

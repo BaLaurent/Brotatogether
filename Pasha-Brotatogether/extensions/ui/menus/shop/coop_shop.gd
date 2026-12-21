@@ -247,33 +247,21 @@ func _on_GoButton_pressed(player_index: int) -> void:
 	if _bt_client_shop_not_ready():
 		return
 	if in_multiplayer_game:
-		if steam_connection.is_host():
-			_on_go_button_pressed_brotatogether(player_index)
-		steam_connection.shop_go_button_pressed(not _player_pressed_go_button[player_index])
+		_bt_request_go(player_index, not _player_pressed_go_button[player_index])
 	else:
 		._on_GoButton_pressed(player_index)
 
 
-func _on_go_button_pressed_brotatogether(player_index: int)->void :
-	if get_tree().paused:
+# Vanilla un-readies a player whose cursor leaves their GO. In multiplayer only the local
+# player's own cursor counts. Every other cursor here is a mirror, moved by its owner's focus
+# messages and by panel rebuilds: a mirror leaving its GO used to un-ready the LOCAL player (a
+# client can only send its own GO state) and cost the host two full shop broadcasts, whose
+# rebuilds moved mirrors again. That loop flooded a three-player shop until the clients froze
+# (live, 2026-12-21). The owner's own machine reports its moves off GO.
+func _on_GoButton_focus_exited(player_index: int) -> void:
+	if in_multiplayer_game and player_index != steam_connection.get_my_index():
 		return
-
-	if _player_pressed_go_button[player_index]:
-		_clear_go_button_pressed(player_index)
-		return
-
-	_player_pressed_go_button[player_index] = true
-	var checkmark = _get_checkmark(player_index)
-	if checkmark != null:
-		checkmark.show()
-
-	for other_player_index in RunData.get_player_count():
-		if not _player_pressed_go_button[other_player_index] and not steam_connection.left_players.has(other_player_index):
-			return
-
-	RunData.current_wave += 1
-	steam_connection.leave_shop()
-	var _error = get_tree().change_scene(MenuData.game_scene)
+	._on_GoButton_focus_exited(player_index)
 
 
 func _receive_leave_shop() -> void:
@@ -283,18 +271,53 @@ func _receive_leave_shop() -> void:
 
 func _clear_go_button_pressed(player_index: int) -> void :
 	if in_multiplayer_game:
-		if steam_connection.is_host():
-			._clear_go_button_pressed(player_index)
-		steam_connection.shop_go_button_pressed(false)
+		_bt_request_go(player_index, false)
 	else:
 		._clear_go_button_pressed(player_index)
 
 
-func _client_shop_go_button_pressed(latest_go_state : bool, player_index : int) -> void:
-	# Make the go function change the state to the new state by setting to the
-	# opposite
-	_player_pressed_go_button[player_index] = not latest_go_state
-	_on_GoButton_pressed(player_index)
+# A GO state change: the host applies it, a client asks the host for its own player's (the
+# host's shop packets bring every GO_PRESSED back).
+func _bt_request_go(player_index: int, pressed: bool) -> void:
+	if steam_connection.is_host():
+		_bt_set_go(player_index, pressed)
+	elif player_index == steam_connection.get_my_index():
+		steam_connection.shop_go_button_pressed(pressed)
+
+
+# Host: a client's GO message carries the state it wants, not a toggle.
+func _client_shop_go_button_pressed(pressed : bool, player_index : int) -> void:
+	_bt_set_go(player_index, pressed)
+
+
+# Host: the only place a GO state changes. A request for the state a player already has sends
+# nothing: it used to rebroadcast the whole shop twice, so a client repeating GO(false) on every
+# shop packet fed itself. A change goes out once, and the last player to get ready starts the
+# next wave.
+func _bt_set_go(player_index: int, pressed: bool) -> void:
+	if get_tree().paused or _player_pressed_go_button[player_index] == pressed:
+		return
+	if pressed:
+		_player_pressed_go_button[player_index] = true
+		var checkmark = _get_checkmark(player_index)
+		if checkmark != null:
+			checkmark.show()
+		if _bt_leave_if_everyone_ready():
+			return
+	else:
+		._clear_go_button_pressed(player_index)
+	send_shop_state()
+
+
+# Host: once every player still in the run is ready, everyone moves on to the next wave.
+func _bt_leave_if_everyone_ready() -> bool:
+	for i in RunData.get_player_count():
+		if not _player_pressed_go_button[i] and not steam_connection.left_players.has(i):
+			return false
+	RunData.current_wave += 1
+	steam_connection.leave_shop()
+	var _error = get_tree().change_scene(MenuData.game_scene)
+	return true
 
 
 func on_shop_item_bought(shop_item: ShopItem, player_index: int) -> void:
@@ -600,12 +623,10 @@ func _update_shop(shop_dictionary : Dictionary) -> void:
 			# The host moved this player's cursor itself (its refocus after that player's buy,
 			# reroll or lock): its view is the newest.
 			_bt_remote_focus.erase(player_index)
-		elif _bt_remote_focus.has(player_index):
-			focus = _bt_remote_focus[player_index]
 		if focus is Dictionary:
 			# Deferred: set_shop_items queues the game's own (positional) refocus, which would
 			# otherwise land after ours and leave this player's cursor on a different offer.
-			call_deferred("_set_client_focus_for_player", focus, player_index)
+			call_deferred("_bt_refocus_rebuilt_panel", focus, player_index)
 		else:
 			print_debug("WARN - missing focus for player ", player_index, " ", player_dict)
 
@@ -715,6 +736,14 @@ func _on_shop_focus_received(focus_dict : Dictionary, player_index : int) -> voi
 	_bt_remote_focus[player_index] = focus_dict
 	if not waiting_to_start_shop:
 		_set_client_focus_for_player(focus_dict, player_index)
+
+
+# A rebuilt panel gets its cursor back once the frame's packets are all in. The player's own
+# newest message wins over the focus captured when the packet arrived: on a busy link several
+# packets land per frame, and applying a captured focus over a newer move left the mirror on a
+# control its owner had already left (often their GO).
+func _bt_refocus_rebuilt_panel(focus_dict : Dictionary, player_index : int) -> void:
+	_set_client_focus_for_player(_bt_remote_focus.get(player_index, focus_dict), player_index)
 
 
 # Focus targets are addressed by content, never by position: the two sides' containers are built
@@ -1166,12 +1195,7 @@ func _on_RerollButton_pressed(player_index: int)->void :
 func _on_player_left_run(_player_index : int) -> void:
 	if not in_multiplayer_game or not steam_connection.is_host() or get_tree().paused:
 		return
-	for i in RunData.get_player_count():
-		if not _player_pressed_go_button[i] and not steam_connection.left_players.has(i):
-			return
-	RunData.current_wave += 1
-	steam_connection.leave_shop()
-	var _error = get_tree().change_scene(MenuData.game_scene)
+	var _left := _bt_leave_if_everyone_ready()
 
 
 # An item popup is not part of the carousel pages, so paging a panel to a stats page left that
