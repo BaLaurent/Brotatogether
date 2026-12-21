@@ -271,6 +271,7 @@ func _ready():
 		steam_connection.connect("enemy_rows", self, "_enemy_rows_update")
 		steam_connection.connect("side_state", self, "_side_state_update")
 		steam_connection.connect("state_events", self, "_state_events")
+		steam_connection.connect("fx_events", self, "_fx_events")
 		steam_connection.connect("enemy_statics_requested", self, "_on_enemy_statics_requested")
 		steam_connection.connect("host_run_ended", self, "_host_run_ended")
 		steam_connection.connect("player_left_run", self, "_on_player_left_run")
@@ -504,6 +505,7 @@ func _send_game_state() -> void:
 	state_dict["PETS"] = _host_pets_array()
 	state_dict["PET_KINDS"] = _pet_kinds_out
 	state_dict["UNIT_HP"] = _host_unit_hp_rows()
+	state_dict["EVOLVED"] = _host_evolution_rows()
 	state_dict["ENEMY_PROJECTILES"] = _host_enemy_projectiles_array()
 	state_dict["PUDDLES"] = _host_puddles_array()
 	state_dict["POACHER_ZONES"] = _host_poacher_zones()
@@ -523,19 +525,22 @@ func _send_game_state() -> void:
 	# live rows still flowing for "dead" ids (the run-5 rows-vs-alive deficit).
 	for dead_id in events_dict["BATCHED_ENEMY_DEATHS"]:
 		_deaths_reported[dead_id] = true
-	events_dict["BATCHED_HIT_EFFECTS"] = brotatogether_options.batched_hit_effects.duplicate()
+	# One-shot cosmetic effects -> their own unreliable packets (_send_fx_packets): a lost one
+	# only loses a flash, a number or a sound, and no longer stalls the reliable stream above.
+	var fx_dict = {}
+	fx_dict["BATCHED_HIT_EFFECTS"] = brotatogether_options.batched_hit_effects.duplicate()
 	brotatogether_options.batched_hit_effects.clear()
-	events_dict["BATCHED_HIT_PARTICLES"] = brotatogether_options.batched_hit_particles.duplicate()
+	fx_dict["BATCHED_HIT_PARTICLES"] = brotatogether_options.batched_hit_particles.duplicate()
 	brotatogether_options.batched_hit_particles.clear()
-	events_dict["BATCHED_FLOATING_TEXT"] = brotatogether_options.batched_floating_text.duplicate()
+	fx_dict["BATCHED_FLOATING_TEXT"] = brotatogether_options.batched_floating_text.duplicate()
 	brotatogether_options.batched_floating_text.clear()
-	events_dict["BATCHED_UNIT_FLASHES"] = brotatogether_options.batched_unit_flashes.duplicate()
+	fx_dict["BATCHED_UNIT_FLASHES"] = brotatogether_options.batched_unit_flashes.keys()
 	brotatogether_options.batched_unit_flashes.clear()
-	events_dict["BATCHED_2D_SOUNDS"] = brotatogether_options.batched_2d_sounds.duplicate()
+	fx_dict["BATCHED_2D_SOUNDS"] = brotatogether_options.batched_2d_sounds.duplicate()
 	brotatogether_options.batched_2d_sounds.clear()
-	events_dict["BATCHED_SOUNDS"] = brotatogether_options.batched_sounds.duplicate()
+	fx_dict["BATCHED_SOUNDS"] = brotatogether_options.batched_sounds.duplicate()
 	brotatogether_options.batched_sounds.clear()
-	events_dict["BATCHED_EXPLOSIONS"] = brotatogether_options.batched_explosions.duplicate()
+	fx_dict["BATCHED_EXPLOSIONS"] = brotatogether_options.batched_explosions.duplicate()
 	brotatogether_options.batched_explosions.clear()
 	# Boss stomp holes are permanent walls: reliable, like deaths (a lost one = a wall the
 	# client walks through).
@@ -576,12 +581,15 @@ func _send_game_state() -> void:
 			break
 	if has_events:
 		steam_connection.send_game_events(events_dict)
+	_send_fx_packets(fx_dict)
 
 	if brotatogether_options.is_solo_test:
 		# Solo ghost replay expects one combined dict (positions + batches together).
 		var merged = state_dict.duplicate()
 		for k in events_dict:
 			merged[k] = events_dict[k]
+		for k in fx_dict:
+			merged[k] = fx_dict[k]
 		_ghost_queue.push_back({"time": Time.get_ticks_msec(), "state": merged})
 
 
@@ -598,6 +606,11 @@ const SIDE_SECTIONS := [["ITEMS"], ["NEUTRALS"], ["ENEMY_PROJECTILES", "EP_FILES
 		["PLAYER_PROJECTILES", "PP_FILES"], ["CONSUMABLES", "CS_FILES"], ["STRUCTURES", "ST_FILES"],
 		["PETS", "PET_KINDS", "PET_FILES"]]
 const SIDE_PACKET_OVERHEAD := 100   # SEQ, T, key names, gzip and relay headers
+# One-shot cosmetic batches sent as MESSAGE_TYPE_FX_EVENTS (unreliable). Explosions here are the
+# client's ghost explosions (spawn_explosion sets is_ghost_explosion): cosmetic too. Deaths,
+# player deaths, holes and enemy spawns stay reliable in the events packet.
+const FX_KEYS := ["BATCHED_HIT_EFFECTS", "BATCHED_HIT_PARTICLES", "BATCHED_FLOATING_TEXT",
+		"BATCHED_UNIT_FLASHES", "BATCHED_2D_SOUNDS", "BATCHED_SOUNDS", "BATCHED_EXPLOSIONS"]
 var _side_seqs := {}   # client: section's first key -> newest SEQ applied for it
 var _last_state_bytes : int = 0   # host: last tick's MAIN_STATE + SIDE_STATE payload bytes
 
@@ -632,6 +645,35 @@ func _send_side_packets(state_dict : Dictionary) -> int:
 	if used > 0:
 		sent += _send_side(side)
 	return sent
+
+
+# Host: sends this tick's effects in as few FX_EVENTS packets as stay under the unreliable cap.
+# Every part carries all FX_KEYS (the client indexes them directly); each list is spread evenly
+# over the parts. Nothing is sent on a tick without effects.
+func _send_fx_packets(fx : Dictionary) -> void:
+	var entries = 0
+	for k in FX_KEYS:
+		entries += fx[k].size()
+	if entries == 0:
+		return
+	var budget = steam_connection.UNRELIABLE_MAX_BYTES - SIDE_PACKET_OVERHEAD
+	var parts = int(ceil(float(var2bytes(fx).compress(File.COMPRESSION_GZIP).size()) / budget))
+	if parts <= 1:
+		steam_connection.send_fx_events(fx)
+		return
+	var packets = []
+	for _p in parts:
+		var part = {}
+		for k in FX_KEYS:
+			part[k] = []
+		packets.push_back(part)
+	for k in FX_KEYS:
+		var list = fx[k]
+		var n = list.size()
+		for i in n:
+			packets[int(i * parts / n)][k].push_back(list[i])
+	for part in packets:
+		steam_connection.send_fx_events(part)
 
 
 func _send_side(side : Dictionary) -> int:
@@ -793,7 +835,7 @@ func _state_update(state_dict : Dictionary) -> void:
 	_last_enemy_rows = _main_rows + _chunk_rows
 	var bosses_update_time = Time.get_ticks_usec() - before
 
-	# Enemy deaths + flashes + explosions moved to _state_events (reliable channel).
+	# Enemy deaths -> _state_events (reliable); flashes + explosions -> _fx_events (unreliable).
 	var enemy_deaths_update_time = 0
 
 	var player_projectiles_update_time = 0   # a side section, applied below
@@ -813,6 +855,7 @@ func _state_update(state_dict : Dictionary) -> void:
 
 	var structures_update_time = 0   # structures and pets are side sections, applied above
 	var pets_update_time = 0
+	_update_evolutions(state_dict.get("EVOLVED", PoolIntArray()))
 	_update_unit_hp(state_dict.get("UNIT_HP", PoolIntArray()))
 
 	var enemy_projectiles_update_time = 0
@@ -820,7 +863,7 @@ func _state_update(state_dict : Dictionary) -> void:
 	_update_puddles(state_dict.get("PUDDLES", PoolByteArray()))
 	_update_poacher_zones(state_dict.get("POACHER_ZONES", PoolIntArray()))
 
-	# Hit effects/particles/floating-text/sounds moved to _state_events (reliable channel).
+	# Hit effects/particles/floating-text/sounds -> _fx_events (unreliable FX_EVENTS).
 	var enemy_hit_effects_update_time = 0
 	var enemy_hit_particles_update_time = 0
 	var floating_text_update_time = 0
@@ -855,7 +898,7 @@ func _state_update(state_dict : Dictionary) -> void:
 func _state_events(events_dict : Dictionary) -> void:
 	# Reliable one-shot deltas split out of the positional snapshot. Deaths are recorded in
 	# client_dead_ids so a late/reordered unreliable roster snapshot can't respawn a killed
-	# enemy (_update_enemy consults it). Effects/sounds are cosmetic and simply applied.
+	# enemy (_update_enemy consults it). Cosmetic effects ride _fx_events instead.
 	# Record enemy statics before positional rows for these ids can spawn them (this reliable
 	# packet may arrive a tick before/after the unreliable snapshot; _apply_enemy_rows defers
 	# any row whose statics aren't here yet).
@@ -881,7 +924,15 @@ func _state_events(events_dict : Dictionary) -> void:
 			if is_instance_valid(dead_player) and not dead_player.dead:
 				dead_player.die(Entity.DieArgs.new())
 
-	for flashing_unit_id in events_dict["BATCHED_UNIT_FLASHES"]:
+	if is_instance_valid(_gpe_spawner) and _gpe_spawner.has_method("spawn_hole_replica"):
+		for hole in events_dict.get("BATCHED_HOLES", []):
+			_gpe_spawner.call_deferred("spawn_hole_replica", Vector2(hole[0], hole[1]))
+
+
+# Unreliable one-shot cosmetic effects (MESSAGE_TYPE_FX_EVENTS, host _send_fx_packets). Every
+# packet carries all FX_KEYS. A lost packet only loses these effects.
+func _fx_events(fx_dict : Dictionary) -> void:
+	for flashing_unit_id in fx_dict["BATCHED_UNIT_FLASHES"]:
 		var flashing_unit
 		if client_enemies.has(flashing_unit_id):
 			flashing_unit = client_enemies[flashing_unit_id]
@@ -897,20 +948,16 @@ func _state_events(events_dict : Dictionary) -> void:
 					and flashing_unit.sprite.material == flashing_unit.flash_mat:
 				_bt_player_flash_ok += 1
 
-	for explosion in events_dict["BATCHED_EXPLOSIONS"]:
+	for explosion in fx_dict["BATCHED_EXPLOSIONS"]:
 		call_deferred("spawn_explosion", explosion)
 
-	if is_instance_valid(_gpe_spawner) and _gpe_spawner.has_method("spawn_hole_replica"):
-		for hole in events_dict.get("BATCHED_HOLES", []):
-			_gpe_spawner.call_deferred("spawn_hole_replica", Vector2(hole[0], hole[1]))
+	_update_batched_hit_effects(fx_dict["BATCHED_HIT_EFFECTS"])
+	_update_batched_hit_particles(fx_dict["BATCHED_HIT_PARTICLES"])
+	_update_batched_floating_text(fx_dict["BATCHED_FLOATING_TEXT"])
 
-	_update_batched_hit_effects(events_dict["BATCHED_HIT_EFFECTS"])
-	_update_batched_hit_particles(events_dict["BATCHED_HIT_PARTICLES"])
-	_update_batched_floating_text(events_dict["BATCHED_FLOATING_TEXT"])
-
-	for sound in events_dict["BATCHED_SOUNDS"]:
+	for sound in fx_dict["BATCHED_SOUNDS"]:
 		SoundManager.call_deferred("play", load(sound["RESOURCE_PATH"]))
-	for sound in events_dict["BATCHED_2D_SOUNDS"]:
+	for sound in fx_dict["BATCHED_2D_SOUNDS"]:
 		SoundManager2D.call_deferred("play", load(sound["RESOURCE_PATH"]), Vector2(sound["X_POS"], sound["Y_POS"]))
 
 
@@ -1153,8 +1200,8 @@ func _apply_client_evolution(enemy, evolution : int) -> void:
 
 # BTMISS backstop (host): a client received rows for these ids but never got their spawn
 # statics (its Main was still loading when the one-shot event went out, or any other loss).
-# Rebuild and resend them. Every other batch key must be present -- the client's
-# _state_events indexes them unconditionally. An id no longer alive is simply skipped: the
+# Rebuild and resend them. BATCHED_ENEMY_DEATHS must be present -- the client's _state_events
+# indexes it unconditionally. An id no longer alive is simply skipped: the
 # reliable death event (buffered too, now) clears it on the client.
 func _on_enemy_statics_requested(ids) -> void:
 	if not steam_connection.is_host():
@@ -1170,11 +1217,7 @@ func _on_enemy_statics_requested(ids) -> void:
 	if spawns.empty():
 		return
 	print("BTMISS host resending statics for %d id(s)" % spawns.size())
-	steam_connection.send_game_events({
-		"BATCHED_ENEMY_DEATHS": [], "BATCHED_HIT_EFFECTS": [], "BATCHED_HIT_PARTICLES": [],
-		"BATCHED_FLOATING_TEXT": [], "BATCHED_UNIT_FLASHES": [], "BATCHED_2D_SOUNDS": [],
-		"BATCHED_SOUNDS": [], "BATCHED_EXPLOSIONS": [], "BATCHED_ENEMY_SPAWNS": spawns,
-	})
+	steam_connection.send_game_events({"BATCHED_ENEMY_DEATHS": [], "BATCHED_ENEMY_SPAWNS": spawns})
 
 
 # Decode a flat enemy/boss int-row buffer (see _unit_row) and feed each enemy to the
@@ -1335,7 +1378,19 @@ func spawn_enemy(enemy_dict) -> void:
 			for shape in hurtbox.get_children():
 				if shape is CollisionShape2D or shape is CollisionPolygon2D:
 					shape.disabled = true
-
+	else:
+		# Client replica, positioned by interpolation every frame. As a kinematic body it still ran
+		# test_motion against every other replica each physics tick (issue #5: 10-17 fps at 110+
+		# enemies). Static + empty mask: no motion queries, no replica pairs. The layer stays:
+		# weapon Range areas (mask 5) still see it.
+		enemy.mode = RigidBody2D.MODE_STATIC
+		enemy.collision_mask = 0
+	# EvilMob's areas eat this machine's Gold replicas and evolve the replica locally: the host's
+	# EVOLVED rows are the only source of evolution on a replica.
+	for area_name in ["ItemAttractArea", "ItemPickUpArea"]:
+		var area = enemy.get_node_or_null(area_name)
+		if area != null:
+			area.monitoring = false
 	_entities_container.add_child(enemy)
 	enemy.set_meta("btg_ghost_enemy", true)
 	_apply_client_evolution(enemy, enemy_dict.get("EVOLUTION", 0))
@@ -1360,8 +1415,9 @@ func _wire_replica_boss_lifebar(boss) -> void:
 		boss.life_bar.hide()
 
 
-# UNIT_HP: [id, current, max] for each live unit with a life bar -- bosses/elites and the
-# scapegoat / dino egg pets. Replicas take no damage, so this is the only source of their bars.
+# UNIT_HP: [id, current, max] for each live unit with a life bar -- bosses/elites, the
+# scapegoat / dino egg pets and evolved EvilMobs. Replicas take no damage, so this is the only
+# source of their bars.
 func _host_unit_hp_rows() -> PoolIntArray:
 	var rows := PoolIntArray()
 	for units in [_entity_spawner.bosses, _entity_spawner.pets]:
@@ -1370,7 +1426,31 @@ func _host_unit_hp_rows() -> PoolIntArray:
 				rows.push_back(unit.network_id)
 				rows.push_back(unit.current_stats.health)
 				rows.push_back(unit.max_stats.health)
+	for unit in _entity_spawner.enemies:
+		if is_instance_valid(unit) and not unit.dead and unit is EvilMob and unit.evolution >= 1:
+			rows.push_back(unit.network_id)
+			rows.push_back(unit.current_stats.health)
+			rows.push_back(unit.max_stats.health)
 	return rows
+
+
+# EVOLVED: [id, evolution] for each live EvilMob that evolved on the host (picked up materials).
+func _host_evolution_rows() -> PoolIntArray:
+	var rows := PoolIntArray()
+	for unit in _entity_spawner.enemies:
+		if is_instance_valid(unit) and not unit.dead and unit is EvilMob and unit.evolution >= 1:
+			rows.push_back(unit.network_id)
+			rows.push_back(unit.evolution)
+	return rows
+
+
+# Client: replays the host's EvilMob evolutions on the replicas. Vanilla evolve() sets the
+# texture, the bar position and visibility; UNIT_HP (applied right after) overwrites its health.
+func _update_evolutions(rows) -> void:
+	for k in range(0, rows.size() - 1, 2):
+		var unit = client_enemies.get(rows[k])
+		if is_instance_valid(unit) and not unit.dead and unit is EvilMob and unit.evolution != rows[k + 1]:
+			unit.evolve(rows[k + 1])
 
 
 # Client: health_updated drives the replica's own bar handler (wired above for bosses, in

@@ -58,6 +58,7 @@ func _init():
 	# Its old client-only deactivate() is unnecessary now that the base one is purely cosmetic.
 	ModLoaderMod.install_script_extension(ext_dir + "ui/menus/shop/player_gear_container.gd")
 	ModLoaderMod.install_script_extension(ext_dir + "ui/menus/global/focus_emulator.gd")
+	ModLoaderMod.install_script_extension(ext_dir + "ui/menus/global/popup_manager.gd")
 	call_deferred("_install_late_extensions")
 
 

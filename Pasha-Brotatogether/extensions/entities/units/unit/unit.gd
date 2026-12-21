@@ -80,7 +80,8 @@ func update_client_enemy(unit_dict : Dictionary) -> void:
 
 	sprite.self_modulate = Color8(modulate_r, modulate_g, modulate_b, modulate_a)
 
-	call_deferred("_update_client_animation", unit_dict.get("MIRRORED", null))
+	# Both callers already defer update_client_enemy: no second deferral per replica per snapshot.
+	_update_client_animation(unit_dict.get("MIRRORED", null))
 
 
 # Host-sent facing wins over the movement-derived one (see main.gd ENEMY_ROW_BYTES). Pets ride

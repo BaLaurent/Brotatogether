@@ -2,6 +2,8 @@ extends "res://ui/menus/shop/coop_shop.gd"
 const BT_VERBOSE := false   # per-shop BTSTATS stat dumps (two-machine debugging only)
 const CarouselKeys = preload("res://mods-unpacked/Pasha-Brotatogether/ui/shop/carousel_keys.gd")
 const SteamConnectionScript = preload("res://mods-unpacked/Pasha-Brotatogether/steam_connection.gd")
+const MT_SCENE_READY = SteamConnectionScript.MessageType.MESSAGE_TYPE_SCENE_READY
+const SHOP_SCREEN := "shop"
 
 # Shop item strings on the wire are the item id, suffixed "#<n>" for the n-th (n > 0) shop
 # item with that same id in the container, so duplicates stay addressable.
@@ -58,8 +60,9 @@ var is_self_call = false
 var player_in_scene = [true, false, false, false]
 var waiting_to_start_shop = false
 # BTSHOPREADY / BTSHOPSTATUS: ms from this shop's _ready until it opened (client: the host's
-# first shop packet; host: every member's STATUS reporting the shop scene). GO and every other
-# press are ignored on a client until then.
+# first shop packet; host: every member reporting the shop scene, by its reliable SCENE_READY
+# sent from the client's _ready, or by its 1 Hz STATUS as a fallback). Until then a client's GO
+# is disabled and every other press is ignored.
 var _bt_shop_enter_ms := 0
 
 var _bt_last_sent_focus := ""
@@ -116,6 +119,11 @@ func _ready():
 		steam_connection.connect("receive_leave_shop", self, "_receive_leave_shop")
 		steam_connection.connect("player_left_run", self, "_on_player_left_run")
 
+		if not steam_connection.is_host():
+			# Tell the host at once (reliable) instead of waiting for the next 1 Hz STATUS, and grey
+			# GO out until the host's first shop packet (_update_shop re-enables it).
+			_get_go_button(steam_connection.get_my_index()).disabled = true
+			steam_connection.send_message(MT_SCENE_READY, {"SCREEN": SHOP_SCREEN}, 0)
 		if steam_connection.is_host():
 			steam_connection.send_host_entered_shop()
 		elif not steam_connection.take_resync_for("shop").empty():
@@ -157,6 +165,11 @@ func _client_status_received(client_data : Dictionary, player_index : int) -> vo
 
 
 func _on_net_message(message_type : int, data : Dictionary, sender_index : int) -> void:
+	if message_type == MT_SCENE_READY:
+		if steam_connection.is_host() and waiting_to_start_shop and sender_index >= 0 and str(data.get("SCREEN", "")) == SHOP_SCREEN:
+			player_in_scene[sender_index] = true
+			print("BTSHOPSTATUS wave=%d p%d ms=%d scene=ready" % [RunData.current_wave, sender_index, OS.get_ticks_msec() - _bt_shop_enter_ms])
+		return
 	if message_type != SteamConnectionScript.MessageType.MESSAGE_TYPE_SHOP_RESYNC_REQUEST:
 		return
 	if steam_connection.is_host() and sender_index >= 0 and not waiting_to_start_shop:
@@ -193,9 +206,9 @@ func _on_shop_item_focused(shop_item: ShopItem, player_index : int) -> void:
 
 
 # Until the host's first shop packet lands, a client's panels are empty and _reroll_price is
-# still its default 0 -- which let anyone reroll for free during the 2-3 s window, and let
-# presses act on an inventory that is not there yet. The flag already existed; it was only
-# consulted to decide when to send.
+# still its default 0 -- which let anyone reroll for free during that window, and let presses
+# act on an inventory that is not there yet. GO is also disabled meanwhile (_ready); this guard
+# still covers the other presses and the harness, which calls _on_GoButton_pressed directly.
 func _bt_client_shop_not_ready() -> bool:
 	return in_multiplayer_game and not steam_connection.is_host() and waiting_to_start_shop
 
@@ -663,7 +676,9 @@ func _update_shop(shop_dictionary : Dictionary) -> void:
 			_update_stats(player_index)
 
 		if waiting_to_start_shop:
-			print("BTSHOPREADY wave=%d idx=%d ms=%d" % [RunData.current_wave, steam_connection.get_my_index(), OS.get_ticks_msec() - _bt_shop_enter_ms])
+			var go_button = _get_go_button(steam_connection.get_my_index())
+			print("BTSHOPREADY wave=%d idx=%d ms=%d go_disabled=%s" % [RunData.current_wave, steam_connection.get_my_index(), OS.get_ticks_msec() - _bt_shop_enter_ms, go_button.disabled])
+			go_button.disabled = false
 		waiting_to_start_shop = false
 
 

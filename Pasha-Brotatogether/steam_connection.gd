@@ -102,6 +102,9 @@ enum MessageType {
 	# PLAYERS: [JSON string of PlayerRunData.serialize() per player], CHARACTERS: [ids],
 	# BONUS_GOLD, + the scene's own extras (main: ROUND_STARTED, TIME_LEFT, WAVE_OVER, DEAD)}
 	MESSAGE_TYPE_RESYNC,
+	# Host -> clients, unreliable (CH_STATE): one-shot cosmetic effects split out of
+	# MAIN_STATE_EVENTS (main.gd FX_KEYS). A lost packet only loses a flash, a number or a sound.
+	MESSAGE_TYPE_FX_EVENTS,
 }
 
 # Client: set by _receive_run_ended so the host's expected room close right after it is
@@ -387,6 +390,9 @@ signal enemy_statics_requested(ids)
 signal host_run_ended(won, delay)
 
 signal state_events(events_dict)
+
+# Client-side: one-shot cosmetic effects (MESSAGE_TYPE_FX_EVENTS), applied on arrival.
+signal fx_events(fx_dict)
 
 signal client_position(client_position_dict, player_index)
 
@@ -1218,6 +1224,7 @@ const STATE_TYPES := [
 	MessageType.MESSAGE_TYPE_SIDE_STATE,
 	MessageType.MESSAGE_TYPE_CLIENT_POSITION,
 	MessageType.MESSAGE_TYPE_STATUS,
+	MessageType.MESSAGE_TYPE_FX_EVENTS,
 ]
 
 # One-shot deltas that must arrive: reliable, on their own stream so a stalled control
@@ -1297,15 +1304,17 @@ func _net_count(table : Dictionary, message_type : int, bytes : int) -> void:
 
 # "type:messages/kB" for the three heaviest types of a window.
 func _net_top(table : Dictionary) -> String:
+	# Scalar keys (bytes * 256 + type): Godot 3's Array.sort() does not order arrays of arrays.
+	# The message type is a u8 on the wire, so 256 is a safe radix.
 	var rows := []
 	for message_type in table:
-		rows.push_back([table[message_type][1], message_type])
+		rows.push_back(table[message_type][1] * 256 + message_type)
 	rows.sort()
 	rows.invert()
 	var names : Array = MessageType.keys()
 	var parts := []
 	for i in int(min(3, rows.size())):
-		var message_type : int = rows[i][1]
+		var message_type : int = rows[i] % 256
 		var short_name : String = str(names[message_type]).replace("MESSAGE_TYPE_", "")
 		parts.push_back("%s:%d/%dkB" % [short_name, table[message_type][0], table[message_type][1] / 1024])
 	return PoolStringArray(parts).join(",")
@@ -1411,6 +1420,10 @@ func _dispatch(message_type : int, data : Dictionary, sender_id : int, wire_byte
 			_queue_game_state(data)
 	elif message_type == MessageType.MESSAGE_TYPE_MAIN_STATE_EVENTS:
 		_receive_game_events(data)
+	elif message_type == MessageType.MESSAGE_TYPE_FX_EVENTS:
+		# Not buffered like state_events: effects that land during a scene load are dropped.
+		if not is_host():
+			emit_signal("fx_events", data)
 	elif message_type == MessageType.MESSAGE_TYPE_ENEMY_ROWS:
 		# Collected, not applied: only the newest SEQ's chunks go out (_emit_newest_enemy_chunks).
 		if not is_host():
@@ -1750,9 +1763,14 @@ func send_side_state(side_dict : Dictionary) -> void:
 		send_p2p_packet(side_dict, MessageType.MESSAGE_TYPE_SIDE_STATE)
 
 
+func send_fx_events(fx_dict : Dictionary) -> void:
+	if is_host():
+		send_p2p_packet(fx_dict, MessageType.MESSAGE_TYPE_FX_EVENTS)
+
+
 func send_game_events(events_dict : Dictionary) -> void:
 	if is_host():
-		# One-shot deltas (deaths/spawns/effects) -> CH_EVENTS (reliable) so none are ever lost.
+		# One-shot deltas (deaths/spawns) -> CH_EVENTS (reliable) so none are ever lost.
 		send_p2p_packet(events_dict, MessageType.MESSAGE_TYPE_MAIN_STATE_EVENTS)
 
 

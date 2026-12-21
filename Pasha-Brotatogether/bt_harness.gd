@@ -47,6 +47,8 @@ var _shop_hold := 0.0        # --bt-shop-hold=<s>: wait this long in each co-op 
 var _shop_buy := false       # --bt-shop-buy: buy the cheapest offer and reroll in each co-op shop
 var _hover_storm := false    # --bt-hover-storm: in each co-op shop hold, sweep the local cursor across own panel every 100 ms
 var _double_press := false   # --bt-double-press: press every post-wave choice twice, 250 ms apart (an impatient click)
+var _evil_mobs := false      # --bt-evil-mobs: HOST spawns EvilMobs (debug group) and evolves each one a heartbeat later
+var _evil_mob_seen := {}     # host: network ids of the EvilMobs seen at the previous heartbeat
 var _mouse_scene := 0
 var _mouse_frames := 0
 var _mouse_done := {}
@@ -272,6 +274,9 @@ func _ready() -> void:
 			# HOST: the last wave's boss (e.g. boss_brachiosaurus), via the debug hook.
 			DebugService.spawn_specific_boss = a.substr(10)
 			print("BTHARNESS boss override: %s" % DebugService.spawn_specific_boss)
+		elif a == "--bt-evil-mobs":
+			_evil_mobs = true
+			print("BTHARNESS evil mobs armed")
 	if _mode == "":
 		set_process(false)
 		return
@@ -1267,7 +1272,45 @@ func _hb_tick() -> void:
 	if scene != null and ("_player_projectiles" in scene) and is_instance_valid(scene._player_projectiles):
 		vis = "%d/%d/%d" % [scene._player_projectiles.get_child_count(), scene._materials_container.get_child_count(),
 				scene._consumables_container.get_child_count()]
-	print("BTHARNESS hb %s scene=%s paused=%s wave=%d wave_time=%s chooser=%s lobby=%d seq=%s net=%s cli=%s pl=%s hp=%s fps=%d fx=%s dil=%s boss=%s sum=%s nodes=%s vis=%s" % [_wall_clock(), sname, str(tree.paused), RunData.current_wave, wave_time, chooser, lobby, seq, net, cli, pl, hp, fps, fx, dil, boss, summons, nodes, vis])
+	# evo=evolution:cur/max:bar per live evolved EvilMob (bar "h" = hidden), sorted. The client must
+	# list the same mobs as the host: fewer = EVOLVED not applied, more = a replica evolved locally.
+	var evo = "n/a"
+	if scene != null and ("_entity_spawner" in scene) and is_instance_valid(scene._entity_spawner) and sc != null:
+		var units = scene._entity_spawner.enemies
+		if not sc.is_host() and ("client_enemies" in scene):
+			units = scene.client_enemies.values()
+		var evo_parts = []
+		for u in units:
+			if is_instance_valid(u) and not u.dead and u is EvilMob and u.evolution >= 1:
+				evo_parts.append("%d:%d/%d:%s" % [u.evolution, u.current_stats.health, u.max_stats.health,
+						str(int(u.life_bar.value)) if u.life_bar.visible else "h"])
+		evo_parts.sort()
+		evo = PoolStringArray(evo_parts).join(",") if not evo_parts.empty() else "-"
+	if _evil_mobs and sc != null and sc.is_host() and scene != null and scene.name == "Main" and ("_wave_manager" in scene):
+		_bt_drive_evil_mobs(scene)
+	print("BTHARNESS hb %s scene=%s paused=%s wave=%d wave_time=%s chooser=%s lobby=%d seq=%s net=%s cli=%s pl=%s hp=%s fps=%d fx=%s dil=%s boss=%s sum=%s nodes=%s vis=%s evo=%s" % [_wall_clock(), sname, str(tree.paused), RunData.current_wave, wave_time, chooser, lobby, seq, net, cli, pl, hp, fps, fx, dil, boss, summons, nodes, vis, evo])
+
+
+# --bt-evil-mobs (host): no live EvilMob -> spawn a debug group of them; else evolve every mob
+# already seen at the previous heartbeat, so its client replica exists before it evolves (the
+# live EVOLVED path, not the spawn one).
+func _bt_drive_evil_mobs(scene) -> void:
+	var mobs = []
+	for u in scene._entity_spawner.enemies:
+		if is_instance_valid(u) and not u.dead and u is EvilMob:
+			mobs.append(u)
+	if mobs.empty():
+		var group = scene._wave_manager.debug_groups[0]
+		group.wave_units_data = [load("res://zones/common/debug/debug_unit_1.tres")]
+		scene._entity_spawner.on_group_spawn_timing_reached(group)
+		print("BTHARNESS evil-mob spawn requested")
+		return
+	for m in mobs:
+		if m.evolution == 0 and _evil_mob_seen.has(m.network_id):
+			m.evolve(1)
+			print("BTHARNESS evolve id=%d" % m.network_id)
+	for m in mobs:
+		_evil_mob_seen[m.network_id] = true
 
 
 # --- Release-candidate lobby automation (host) -------------------------------------------
